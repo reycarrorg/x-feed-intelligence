@@ -4,14 +4,19 @@ X Feed Intelligence is a local-first project for turning user-supplied X/Twitter
 
 ## Status
 
-**Research Gate 0 and the Gate 1 contract baseline are merged. Gate 2 is implemented on an unmerged private-review branch.** Gate 2 adds a recording-first CLI, strict normalized analysis core, product-owned SQLite store, Apple Vision recording helper, non-distributable reserved-origin harness, deterministic synthetic evidence, and a reproducible recording-only private package candidate. It does not authorize or claim live X access, an authenticated browser test, a distributable extension, automated scrolling, social interaction, signing, notarization, deployment, or release.
+**Research Gates 0–2 are merged. A Gate 3 hybrid review extension is implemented on an unmerged review branch.** Gate 2 provides a recording-first CLI, strict normalized analysis core, product-owned SQLite store, Apple Vision recording helper, non-distributable reserved-origin harness, deterministic synthetic evidence, and a reproducible recording-only private package. Gate 3 adds a reviewable Manifest V3 extension that can collect visible top-level cards only after the user grants the exact `https://x.com/*` permission and presses Start. A limited, user-authorized Brave smoke test of the review build passed on September 16, 2026; [the evidence and remaining gates are recorded here](docs/gate3/BRAVE_SMOKE_TEST_2026-09-16.md).
+
+A Windows Firefox development build is also available on this branch. It builds
+and loads as a temporary add-on in a separate Firefox profile; this is not a
+signed release or an authenticated-X acceptance result. See the [Windows
+Firefox instructions](docs/gate3/FIREFOX_WINDOWS.md).
 
 The accepted Gate 0 architecture is a local hybrid with two independent inputs and one normalized analysis core:
 
 1. screen recordings supplied by the user; and
-2. a conditional passive browser-extension collector that observes visible posts only while the user browses an explicitly approved X origin.
+2. a conditional browser-extension collector that observes visible posts only while the user browses an explicitly approved X origin; optional, bounded hands-free scrolling is separately enabled in Settings.
 
-The recording path is the production-safe default. Through Gate 2, the future production extension proposal is statically inspected only; browser execution uses a separate non-distributable harness restricted to a reserved synthetic origin with outbound traffic denied. A later live X test requires a new source/schema version and an explicit, user-supervised risk decision; passive extraction may still violate X's Terms and could lead to account enforcement.
+The recording path remains the lower-account-risk default. The Gate 3 extension uses a dedicated live-DOM v2 schema, popup controls plus a count-only page bubble, manual or opt-in bounded assisted scrolling, hidden-tab pause, and hard stops. Each capture part remains below the 10,000-card/15-MiB export limits and the 9-MiB refresh-recovery limit; a verified automatic save starts the next part. The 8-hour duration applies per part. Continuous parts are retained; only standalone manual exports use the ten-file recycling rule. A narrow extension background context handles local downloads; it does not fetch X or other network data. There is no X API access, network interception, cookie access, link opening, media download, or account-action capability. An earlier review build was locally installed and smoke-tested, but this updated candidate has not been tested in the user's Firefox client and is not signed or published; full authenticated-X acceptance, measurement against a reference recording, and account-safety assessment remain incomplete. Passive extraction may still violate X's Terms and could lead to account enforcement.
 
 The product will classify organic posts, exclude advertisements from the normal count, flag manipulation and prompt injection, identify high-signal information and opportunities, verify consequential claims against primary sources, and recommend accounts worth considering for a follow. It will not automatically like, follow, repost, reply, message, or schedule account activity.
 
@@ -43,6 +48,11 @@ Authenticated X testing requires the user. CAPTCHA, login challenges, rate limit
 - [Gate 2 private package boundary](docs/gate2/PACKAGE_BOUNDARY.md)
 - [Gate 2 security and privacy review](docs/gate2/SECURITY_PRIVACY_REVIEW.md)
 - [Gate 3 residual-risk and forbidden supervised test](docs/gate2/GATE3_RESIDUAL_RISK.md)
+- [Gate 3 hybrid implementation](docs/gate3/README.md)
+- [Gate 3 upstream reuse and license provenance](docs/gate3/UPSTREAM_REUSE.md)
+- [Gate 3 user-supervised test protocol](docs/gate3/USER_SUPERVISED_TEST.md)
+- [Gate 3 limited Brave smoke-test record](docs/gate3/BRAVE_SMOKE_TEST_2026-09-16.md)
+- [Windows Firefox development run](docs/gate3/FIREFOX_WINDOWS.md)
 - [Third-party notices](THIRD_PARTY_NOTICES.md)
 - [Security policy](SECURITY.md)
 
