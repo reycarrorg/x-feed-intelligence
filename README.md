@@ -2,6 +2,26 @@
 
 X Feed Intelligence is a local-first project for turning user-supplied X/Twitter feed recordings or explicitly captured visible posts into a deduplicated, source-verified signal report.
 
+## Development checkpoint — 2026-12-24
+
+Under active development. The local durability checkpoint reported 141 synthetic tests, typecheck and Chromium/Firefox builds passing; recovery metadata and durable-count follow-ups are still open. Findings from local development do not establish published source/package parity.
+
+- [Current development record and complete open issue/PR inventory](docs/DEVELOPMENT_CHECKPOINT_2026-12-24.md)
+- [Issues (3 open at checkpoint)](https://github.com/reycarrorg/x-feed-intelligence/issues)
+- [Pull requests (23 open at checkpoint)](https://github.com/reycarrorg/x-feed-intelligence/pulls)
+
+### Remaining acceptance work
+
+- [#31: Incremental analysis and bounded local data lifecycle](https://github.com/reycarrorg/x-feed-intelligence/issues/31)
+- [#30: Consumer acceptance: reliable capture, export, analysis and import](https://github.com/reycarrorg/x-feed-intelligence/issues/30)
+- [#29: Verify capture durability and recovery under interrupted writes](https://github.com/reycarrorg/x-feed-intelligence/issues/29)
+
+### Pull request review
+
+23 open pull requests (including 0 drafts). Review individually against the current development checkpoint; open does not mean approved or merged.
+
+Project goals prioritize local processing, privacy, transparent source, performance and practical quality-of-life improvements where applicable. Installation and usage instructions below describe the repository's verified or documented baseline; local work and pending reviews are not a consumer-ready release. Existing licenses and third-party notices continue to apply.
+
 ## Status
 
 **Research Gates 0–2 are merged. The Gate 3 hybrid review extension is now on `main`.** Gate 2 provides a recording-first CLI, strict normalized analysis core, product-owned SQLite store, Apple Vision recording helper, non-distributable reserved-origin harness, deterministic synthetic evidence, and a reproducible recording-only private package. Gate 3 adds a reviewable Manifest V3 extension that can collect visible top-level cards only after the user grants the exact `https://x.com/*` permission and presses Start. A limited, user-authorized Brave smoke test of the review build passed on September 16, 2026; [the evidence and remaining gates are recorded here](docs/gate3/BRAVE_SMOKE_TEST_2026-09-16.md).
@@ -63,4 +83,4 @@ Real screen recordings, post text, account identifiers, extracted feeds, analysi
 
 ## License
 
-Copyright © 2026 Rolando Carreon. All rights reserved. The source is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). Commercial use is not licensed. Because of that restriction, any later public repository must be described as source-available rather than OSI-approved open source.
+Copyright © 2026 Rolando Carreon. All rights reserved. The source is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). Commercial use is not licensed. Because of that restriction, this public repository is source-available rather than OSI-approved open source.
