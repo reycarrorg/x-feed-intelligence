@@ -330,7 +330,8 @@ class Store:
             raise StoreError("RESTORE_DESTINATION_EXISTS")
         if not _is_local_path(destination):
             raise StoreError("RESTORE_PATH_REJECTED")
-        source = sqlite3.connect(f"file:{backup}?mode=ro", uri=True)
+        # Escape Windows drive paths and URI-sensitive filename characters.
+        source = sqlite3.connect(f"{backup.as_uri()}?mode=ro", uri=True)
         try:
             integrity = source.execute("PRAGMA integrity_check").fetchone()[0]
             app_id = source.execute("PRAGMA application_id").fetchone()[0]

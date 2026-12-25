@@ -262,6 +262,29 @@ class StoreTests(unittest.TestCase):
         with Store(self.db) as original:
             self.assertEqual("1", original.connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0])
 
+    def test_restore_escapes_native_and_uri_sensitive_backup_paths(self):
+        import hashlib
+
+        names = ("backup with spaces.sqlite", "backup#hash.sqlite",
+                 "backup%percent.sqlite", "bäckup-é.sqlite")
+        with Store(self.db) as store:
+            store.import_envelope(self.envelope)
+            for index, name in enumerate(names):
+                with self.subTest(name=name):
+                    backup = self.root / name
+                    restored = self.root / f"restored-{index}.sqlite"
+                    evidence = store.backup(backup, "2030-01-02")
+                    before = hashlib.sha256(backup.read_bytes()).hexdigest()
+                    self.assertEqual(evidence["sha256"], before)
+                    result = Store.restore(backup, restored)
+                    self.assertEqual("RESTORED_ISOLATED_COPY", result["status"])
+                    self.assertEqual(before, hashlib.sha256(backup.read_bytes()).hexdigest())
+                    with Store(restored) as isolated:
+                        self.assertGreater(isolated.connection.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 0)
+                    with self.assertRaises(StoreError) as overwrite:
+                        Store.restore(backup, restored)
+                    self.assertEqual("RESTORE_DESTINATION_EXISTS", overwrite.exception.code)
+
     def test_restore_rejects_symlink_when_platform_can_create_one(self):
         backup = self.root / "backup.sqlite"
         with Store(self.db) as store:
@@ -334,6 +357,30 @@ class AnalysisRenderTests(unittest.TestCase):
         handoff = build_model_handoff(posts, "classification")
         self.assertEqual([], handoff["trusted_control"]["tool_authority"]["allowed_tools"])
         self.assertTrue(all(value is False for value in handoff["authority_result"].values()))
+
+    def test_aggregate_author_density_counts_promoted_posts_not_roles(self):
+        posts = [
+            {"local_post_id": "organic-1", "promotion": {"status": "organic"},
+             "authors": [{"local_author_id": "same-author", "role": "original"}],
+             "relationships": [], "uncertainty": []},
+            {"local_post_id": "organic-2", "promotion": {"status": "organic"},
+             "authors": [{"local_author_id": "same-author", "role": "presenting"}],
+             "relationships": [], "uncertainty": []},
+            {"local_post_id": "promoted-1", "promotion": {"status": "promoted"},
+             "authors": [{"local_author_id": "same-author", "role": "original"},
+                         {"local_author_id": "same-author", "role": "presenting"}],
+             "relationships": [], "uncertainty": []},
+        ]
+        analyses = [{"local_post_id": post["local_post_id"],
+                     "score": {"credibility": 4},
+                     "classification": "A_HIGH_SIGNAL", "uncertainty": []}
+                    for post in posts[:2]]
+        result = aggregate_authors(posts, analyses)
+        self.assertEqual(1, len(result))
+        self.assertEqual(2, result[0]["qualifying_original_post_count"])
+        self.assertAlmostEqual(1 / 3, result[0]["promoted_density"])
+        self.assertEqual("CONSIDER_FOLLOWING_AUTHOR", result[0]["recommendation"])
+        self.assertFalse(result[0]["performed"])
 
     def test_golden_sanitizer_byte_exact(self):
         actual = pretty_bytes(sanitize(load("sanitizer-input.json")))
