@@ -93,11 +93,9 @@ def run(arguments: list[str] | None = None) -> int:
                 result = {"status": "IMPORTED", **imported.__dict__}
         elif args.command == "analyze":
             with Store(args.database) as store:
-                posts = store.list_posts(args.session)
-                records = analyze_posts(posts)
-                for record in records:
-                    store.add_analysis(record)
-                result = {"status": "ANALYZED", "analysis_count": len(records), "author_evidence": aggregate_authors(posts, records)}
+                posts, records, written = store.analyze_session(args.session)
+                result = {"status": "ANALYZED", "analysis_count": len(records), "analysis_rows_written": written,
+                          "author_evidence": aggregate_authors(posts, records)}
         elif args.command == "report":
             with Store(args.database) as store:
                 posts = store.list_posts(args.session)

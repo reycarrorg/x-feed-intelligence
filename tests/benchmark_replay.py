@@ -1,4 +1,4 @@
-"""Measure full synthetic imports and identical replays in fresh processes.
+"""Measure synthetic imports, analysis persistence and repeat analysis in fresh processes.
 
 Run python3 tests/benchmark_replay.py from the repository root. Outputs one
 JSON record per case. RSS is the process high-water mark including fixture
@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from xfi.analysis import aggregate_authors, analyze_posts
+from xfi.analysis import aggregate_authors
 from xfi.canonical import canonical_bytes, digest
 from xfi.store import Store
 from xfi.validation import load_and_validate_envelope
@@ -48,6 +48,37 @@ def synthetic_batch(size):
 
 
 def peak_rss_kib():
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class MemoryCounters(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.K32GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(MemoryCounters), wintypes.DWORD,
+        ]
+        kernel.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+        counters = MemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        if not kernel.K32GetProcessMemoryInfo(
+            kernel.GetCurrentProcess(), ctypes.byref(counters), counters.cb,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return counters.PeakWorkingSetSize // 1024
     if sys.platform not in ("linux", "darwin"):
         return None
     import resource
@@ -65,16 +96,24 @@ def measure(size):
         validated = time.perf_counter()
         first = store.import_envelope(batch)
         imported = time.perf_counter()
-        posts = store.list_posts(first.session_id)
-        recommendations = aggregate_authors(posts, analyze_posts(posts))
+        posts, records, written = store.analyze_session(first.session_id)
+        recommendations = aggregate_authors(posts, records)
         analyzed = time.perf_counter()
         before = store.connection.total_changes
         replay = store.import_envelope(batch)
         finished = time.perf_counter()
         changes = store.connection.total_changes - before
+        post_count = len(posts)
+        del posts, records
+        posts, records, replay_written = store.analyze_session(first.session_id)
+        if aggregate_authors(posts, records) != recommendations:
+            raise AssertionError("Replay changed recommendations")
+        replay_analyzed = time.perf_counter()
+        if written != size or replay_written or store.connection.total_changes != before:
+            raise AssertionError("Unexpected analysis writes")
         if first.idempotent or not replay.idempotent or changes:
             raise AssertionError("Replay modified the database or was not recognized")
-        if not first.canonical_count == replay.canonical_count == len(posts) == size:
+        if not first.canonical_count == replay.canonical_count == post_count == len(posts) == size:
             raise AssertionError("Unexpected canonical count")
         if not recommendations or any(row["performed"] is not False for row in recommendations):
             raise AssertionError("Expected review-only recommendations")
@@ -84,6 +123,8 @@ def measure(size):
             "first_import_ms": round((imported - validated) * 1000, 1),
             "analysis_ms": round((analyzed - imported) * 1000, 1),
             "replay_ms": round((finished - analyzed) * 1000, 1),
+            "analysis_rows_written": written, "replay_analysis_rows_written": replay_written,
+            "replay_analysis_ms": round((replay_analyzed - finished) * 1000, 1),
             "replay_sqlite_changes": changes, "peak_rss_kib": peak_rss_kib(),
         }
 

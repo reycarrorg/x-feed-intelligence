@@ -34,7 +34,12 @@ class CLITests(unittest.TestCase):
             decision = root / "decision.json"
             imported = self.command("import", PACKET, "--database", database)
             session = imported["session_id"]
-            self.assertEqual("ANALYZED", self.command("analyze", "--database", database, "--session", session)["status"])
+            initial = self.command("analyze", "--database", database, "--session", session)
+            replay = self.command("analyze", "--database", database, "--session", session)
+            self.assertEqual("ANALYZED", initial["status"])
+            self.assertGreater(initial["analysis_count"], 0)
+            self.assertEqual(initial["analysis_count"], initial["analysis_rows_written"])
+            self.assertEqual({**initial, "analysis_rows_written": 0}, replay)
             report_result = self.command("report", "--database", database, "--session", session, "--output", report, "--format", "json")
             self.assertEqual("PRIVATE_REPORT_CREATED", report_result["status"])
             backup_result = self.command("backup", "--database", database, "--output", backup, "--created-on", "2030-01-02")

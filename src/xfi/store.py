@@ -12,6 +12,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
+from .analysis import analyze_posts
 from .canonical import canonical_bytes, canonicalize, has_merge_conflict, observation_key
 from .errors import StoreError, ValidationError
 
@@ -227,6 +228,36 @@ class Store:
             self.connection.rollback()
             raise StoreError("IMPORT_ROLLED_BACK") from None
         return ImportResult(session_id, canonical_count, False)
+
+    def analyze_session(self, session_id: str) -> tuple[list[dict], list[dict], int]:
+        """Reevaluate current evidence, committing only changed results in one snapshot."""
+        try:
+            with self.connection:
+                # Pin the read snapshot as well as the writes. A concurrent import
+                # or purge must never receive results computed from older evidence.
+                self.connection.execute("BEGIN")
+                posts = self.list_posts(session_id)
+                records = analyze_posts(posts)
+                written = 0
+                for record in records:
+                    identity = record["analysis_id"]
+                    post_id = record["local_post_id"]
+                    payload = canonical_bytes(record)
+                    previous = self.connection.execute(
+                        "SELECT local_post_id,record_json FROM analyses WHERE analysis_id=?", (identity,)
+                    ).fetchone()
+                    if previous is None:
+                        self.connection.execute("INSERT INTO analyses VALUES (?,?,?)", (identity, post_id, payload))
+                    elif previous[0] != post_id:
+                        raise StoreError("ANALYSIS_ID_CONFLICT")
+                    elif previous[1] != payload:
+                        self.connection.execute("UPDATE analyses SET record_json=? WHERE analysis_id=?", (payload, identity))
+                    else:
+                        continue
+                    written += 1
+            return posts, records, written
+        except sqlite3.Error:
+            raise StoreError("ANALYSIS_ROLLED_BACK") from None
 
     def add_analysis(self, record: dict) -> None:
         try:

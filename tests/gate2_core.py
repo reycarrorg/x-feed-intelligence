@@ -221,6 +221,59 @@ class StoreTests(unittest.TestCase):
         with Store(self.db) as reopened:
             self.assertEqual(1, reopened.connection.execute("PRAGMA secure_delete").fetchone()[0])
 
+    def test_analysis_replay_writes_only_changed_results_and_keeps_reviews(self):
+        with Store(self.db) as store:
+            session = store.import_envelope(self.envelope).session_id
+            store.add_review_decision({
+                "decision_id": "one", "reviewer_local_id": "local", "decided_at": "2030-01-01",
+                "reason": "manual", "decision_type": "classification", "prior_post_ids": [], "observation_ids": [],
+            })
+            posts, records, written = store.analyze_session(session)
+            self.assertEqual(analyze_posts(posts), records)
+            self.assertEqual(len(records), written)
+            self.assertGreater(written, 1)
+        with Store(self.db) as store:
+            before = store.connection.total_changes
+            self.assertEqual((posts, records, 0), store.analyze_session(session))
+            self.assertEqual(before, store.connection.total_changes)
+            # A stale analysis must not be accepted just because the post ID matches.
+            store.add_analysis({**records[0], "manual_action": "outdated"})
+            self.assertEqual((posts, records, 1), store.analyze_session(session))
+            persisted = store.connection.execute(
+                "SELECT record_json FROM analyses WHERE analysis_id=?", (records[0]["analysis_id"],)
+            ).fetchone()[0]
+            self.assertEqual(canonical_bytes(records[0]), persisted)
+            self.assertEqual((posts, records, 0), store.analyze_session(session))
+            self.assertEqual("manual", store.connection.execute("SELECT reason FROM review_decisions").fetchone()[0])
+
+    def test_analysis_failure_preserves_the_previous_batch_and_allows_retry(self):
+        with Store(self.db) as store:
+            session = store.import_envelope(self.envelope).session_id
+            store.connection.execute(
+                "CREATE TEMP TRIGGER fail_second BEFORE INSERT ON analyses WHEN (SELECT COUNT(*) FROM analyses)=1 "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic'); END"
+            )
+            with self.assertRaisesRegex(StoreError, "ANALYSIS_ROLLED_BACK"):
+                store.analyze_session(session)
+            self.assertFalse(store.connection.in_transaction)
+            self.assertEqual(0, store.connection.execute("SELECT COUNT(*) FROM analyses").fetchone()[0])
+            store.connection.execute("DROP TRIGGER fail_second")
+            self.assertGreater(store.analyze_session(session)[2], 1)
+
+    def test_concurrent_purge_does_not_resurrect_stale_analysis(self):
+        with Store(self.db) as store, Store(self.db) as other:
+            session = store.import_envelope(self.envelope).session_id
+
+            def purge_after_read(posts):
+                other.purge_session(session, vacuum=False)
+                return analyze_posts(posts)
+
+            with patch("xfi.store.analyze_posts", side_effect=purge_after_read):
+                with self.assertRaisesRegex(StoreError, "ANALYSIS_ROLLED_BACK"):
+                    store.analyze_session(session)
+            self.assertEqual(([], [], 0), store.analyze_session(session))
+            self.assertEqual(0, store.connection.execute("SELECT COUNT(*) FROM analyses").fetchone()[0])
+
     def test_import_failure_rolls_back_and_digest_conflict(self):
         with Store(self.db) as store:
             with self.assertRaises(StoreError): store.import_envelope(self.envelope, inject_failure=True)
