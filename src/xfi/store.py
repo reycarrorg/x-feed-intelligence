@@ -282,16 +282,25 @@ class Store:
         except (sqlite3.Error, StoreError):
             self.connection.rollback()
             raise StoreError("PURGE_ROLLED_BACK") from None
-        checkpoint = self.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-        checkpoint_ok = checkpoint[0] == 0
-        free = free_space_override if free_space_override is not None else shutil.disk_usage(self.path.parent).free
+        # The delete is committed. Maintenance failures cannot roll it back.
         vacuum_status = "VACUUM_NOT_CONFIGURED"
         if vacuum:
-            if free < self.path.stat().st_size * 2 + 1_048_576:
+            vacuum_status = "VACUUM_NOT_RUN"
+            try:
+                free = free_space_override if free_space_override is not None else shutil.disk_usage(self.path.parent).free
+                if free >= self.path.stat().st_size * 2 + 1_048_576:
+                    self.connection.execute("VACUUM")
+                    vacuum_status = "VACUUM_COMPLETED"
+            except (sqlite3.Error, OSError):
+                # Continue scoped cleanup and report the incomplete purge.
                 vacuum_status = "VACUUM_NOT_RUN"
-            else:
-                self.connection.execute("VACUUM")
-                vacuum_status = "VACUUM_COMPLETED"
+        # VACUUM can write a new WAL. Report the final checkpoint.
+        try:
+            checkpoint = self.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            checkpoint_status = "TRUNCATED" if checkpoint and checkpoint[0] == 0 else "BUSY"
+        except sqlite3.Error:
+            checkpoint_status = "FAILED"
+        checkpoint_ok = checkpoint_status == "TRUNCATED"
         temp_ok = True
         for path in temp_paths or []:
             try:
@@ -299,34 +308,52 @@ class Store:
                     temp_ok = False
                     continue
                 path.unlink(missing_ok=True)
-            except OSError:
+            except (OSError, ValueError):
                 temp_ok = False
         remaining = self.connection.execute("SELECT COUNT(*) FROM sessions WHERE session_id=?", (session_id,)).fetchone()[0]
         orphan_obs = 0 if not child_ids else self.connection.execute("SELECT COUNT(*) FROM observations WHERE observation_id IN (%s)" % ",".join("?" for _ in child_ids), child_ids).fetchone()[0]
         status = "PURGE_COMPLETED" if checkpoint_ok and temp_ok and remaining == 0 and orphan_obs == 0 and vacuum_status != "VACUUM_NOT_RUN" else "PURGE_INCOMPLETE"
-        return {"status": status, "checkpoint": "TRUNCATED" if checkpoint_ok else "BUSY", "vacuum": vacuum_status, "remaining_sessions": remaining, "remaining_observations": orphan_obs, "temp_cleanup": "COMPLETED" if temp_ok else "FAILED", "message": "local purge completed under configured SQLite controls" if status == "PURGE_COMPLETED" else "local purge incomplete; close readers, verify free space, and retry explicitly"}
+        return {"status": status, "checkpoint": checkpoint_status, "vacuum": vacuum_status, "remaining_sessions": remaining, "remaining_observations": orphan_obs, "temp_cleanup": "COMPLETED" if temp_ok else "FAILED", "message": "local purge completed under configured SQLite controls" if status == "PURGE_COMPLETED" else "local purge incomplete; close readers, verify free space, and retry explicitly"}
 
     def backup(self, destination: Path, created_on: str) -> dict:
+        if destination.is_symlink():
+            raise StoreError("BACKUP_EXISTS")
         destination = destination.resolve()
         if destination.exists():
             raise StoreError("BACKUP_EXISTS")
         if not _is_local_path(destination):
             raise StoreError("NONLOCAL_BACKUP_REJECTED")
         self.connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
-        target = sqlite3.connect(destination)
         try:
-            self.connection.backup(target)
-            integrity = target.execute("PRAGMA integrity_check").fetchone()[0]
-            app_id = target.execute("PRAGMA application_id").fetchone()[0]
-            version = target.execute("PRAGMA user_version").fetchone()[0]
-        finally:
-            target.close()
-        if integrity != "ok" or app_id != APPLICATION_ID or version != SCHEMA_VERSION:
-            destination.unlink(missing_ok=True)
-            raise StoreError("BACKUP_VALIDATION_FAILED")
-        value = _sha256(destination)
-        self.connection.execute("INSERT INTO backups VALUES (?,?,?)", (str(destination), value, created_on))
-        self.connection.commit()
+            destination.touch(exist_ok=False, mode=0o600)
+        except FileExistsError:
+            raise StoreError("BACKUP_EXISTS") from None
+        except OSError:
+            raise StoreError("BACKUP_PATH_REJECTED") from None
+        try:
+            with closing(sqlite3.connect(destination)) as target:
+                self.connection.backup(target)
+                integrity = target.execute("PRAGMA integrity_check").fetchone()[0]
+                app_id = target.execute("PRAGMA application_id").fetchone()[0]
+                version = target.execute("PRAGMA user_version").fetchone()[0]
+            if integrity != "ok" or app_id != APPLICATION_ID or version != SCHEMA_VERSION:
+                raise StoreError("BACKUP_VALIDATION_FAILED")
+            value = _sha256(destination)
+            # A verified new backup can reuse a path after the old file moved.
+            with self.connection:
+                self.connection.execute(
+                    "INSERT INTO backups (backup_path, sha256, created_on) VALUES (?,?,?) "
+                    "ON CONFLICT(backup_path) DO UPDATE SET sha256=excluded.sha256, created_on=excluded.created_on",
+                    (str(destination), value, created_on),
+                )
+        except (OSError, sqlite3.Error, StoreError) as exc:
+            try:
+                destination.unlink(missing_ok=True)
+            except OSError:
+                raise StoreError("BACKUP_CLEANUP_FAILED") from None
+            if isinstance(exc, StoreError):
+                raise
+            raise StoreError("BACKUP_WRITE_FAILED") from None
         return {"path": str(destination), "sha256": value, "integrity": "ok", "application_id": app_id, "schema_version": version}
 
     @staticmethod

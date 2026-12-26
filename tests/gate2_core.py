@@ -355,6 +355,65 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(StoreError) as linked: Store.restore(link, self.root / "linked-restore.sqlite")
         self.assertEqual("RESTORE_PATH_REJECTED", linked.exception.code)
 
+    def test_backup_inventory_failure_leaves_no_partial_file_or_transaction(self):
+        backup = self.root / "failed.sqlite"
+        with Store(self.db) as store:
+            store.connection.execute(
+                "CREATE TEMP TRIGGER refuse_inventory BEFORE INSERT ON backups "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic'); END"
+            )
+            with self.assertRaises(StoreError) as caught:
+                store.backup(backup, "2030-01-03")
+            self.assertEqual("BACKUP_WRITE_FAILED", caught.exception.code)
+            self.assertFalse(store.connection.in_transaction)
+            self.assertFalse(backup.exists())
+
+    def test_failed_vacuum_after_commit_reports_incomplete_and_cleans_temp(self):
+        derived = self.root / "derived.tmp"
+        derived.write_text("synthetic")
+        with Store(self.db) as store:
+            store.import_envelope(self.envelope)
+            store.connection.set_authorizer(
+                lambda op, *_: sqlite3.SQLITE_DENY if op == sqlite3.SQLITE_ATTACH else sqlite3.SQLITE_OK
+            )
+            result = store.purge_session("synthetic-dom-001", temp_paths=[derived], temp_root=self.root)
+            store.connection.set_authorizer(None)
+            self.assertEqual("PURGE_INCOMPLETE", result["status"])
+            self.assertEqual("VACUUM_NOT_RUN", result["vacuum"])
+            self.assertEqual(0, result["remaining_sessions"])
+            self.assertEqual(0, result["remaining_observations"])
+            self.assertFalse(derived.exists())
+
+    def test_failed_checkpoint_is_not_a_rollback(self):
+        with Store(self.db) as store:
+            store.import_envelope(self.envelope)
+            def deny_checkpoint(op, name, *_):
+                return sqlite3.SQLITE_DENY if op == sqlite3.SQLITE_PRAGMA and name == "wal_checkpoint" else sqlite3.SQLITE_OK
+            store.connection.set_authorizer(deny_checkpoint)
+            result = store.purge_session("synthetic-dom-001", vacuum=False)
+            store.connection.set_authorizer(None)
+            self.assertEqual("PURGE_INCOMPLETE", result["status"])
+            self.assertEqual("FAILED", result["checkpoint"])
+            self.assertEqual(0, result["remaining_sessions"])
+
+    def test_reusing_retired_backup_path_refreshes_inventory_only_after_verification(self):
+        backup = self.root / "daily.sqlite"
+        archived = self.root / "archived.sqlite"
+        with Store(self.db) as store:
+            store.backup(backup, "2030-01-01")
+            backup.rename(archived)
+            before = archived.read_bytes()
+            store.import_envelope(self.envelope)
+            evidence = store.backup(backup, "2030-01-02")
+            with self.assertRaises(StoreError) as caught:
+                store.backup(backup, "2030-01-03")
+            self.assertEqual("BACKUP_EXISTS", caught.exception.code)
+            rows = store.connection.execute("SELECT backup_path, sha256, created_on FROM backups").fetchall()
+            self.assertEqual([(str(backup.resolve()), evidence["sha256"], "2030-01-02")], [tuple(row) for row in rows])
+            self.assertEqual(before, archived.read_bytes())
+            if os.name == "posix":
+                self.assertEqual(0, backup.stat().st_mode & 0o077)
+
     def test_purge_rollback_vacuum_cleanup_and_orphans(self):
         derived = self.root / "derived-frame.tmp"
         derived.write_text("synthetic")
@@ -368,6 +427,8 @@ class StoreTests(unittest.TestCase):
             self.assertEqual("PURGE_COMPLETED", result["status"])
             self.assertEqual("TRUNCATED", result["checkpoint"])
             self.assertEqual("VACUUM_COMPLETED", result["vacuum"])
+            wal = Path(str(self.db) + "-wal")
+            self.assertTrue(not wal.exists() or wal.stat().st_size == 0)
             self.assertFalse(derived.exists())
             self.assertEqual(0, store.connection.execute("SELECT COUNT(*) FROM observations").fetchone()[0])
             self.assertEqual(0, store.connection.execute("SELECT COUNT(*) FROM canonical_posts").fetchone()[0])
