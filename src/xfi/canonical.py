@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import re
@@ -24,7 +23,7 @@ def pretty_bytes(value: object) -> bytes:
 
 
 def digest(value: dict, field: str = "content_digest") -> str:
-    clone = copy.deepcopy(value)
+    clone = value.copy()
     clone.pop(field, None)
     return "sha256:" + hashlib.sha256(canonical_bytes(clone)).hexdigest()
 
@@ -86,6 +85,12 @@ def relationship_target_ids(observations: list[dict]) -> dict[str, str]:
         observation["platform_post_id"]: local_post_id("platform_id", observation["platform_post_id"])
         for observation in observations if observation.get("platform_post_id")
     }
+    # A visible quoted card is an inspectable relationship target even when it
+    # never appears as a separate top-level feed observation.
+    for observation in observations:
+        quote_id = (observation.get("quote_context") or {}).get("platform_post_id")
+        if quote_id:
+            platform_targets[quote_id] = local_post_id("platform_id", quote_id)
     generated_ids = {local_post_id(*observation_key(observation)) for observation in observations}
     for observation in observations:
         for relationship in observation["relationships"]:
@@ -125,35 +130,55 @@ def _semantic_tokens(observation: dict) -> tuple[tuple[str, ...], tuple[str, ...
         if value
     )
     structured.extend(["review required", observation["promotion"]["status"]])
+    # ASCII absence is decisive only for ASCII input. Keep Unicode case folding
+    # and the longest-first replacement order for overlapping field values.
+    ascii_text = text.lower() if text.isascii() else None
     for value in sorted(structured, key=len, reverse=True):
         normalized = normalized_text(value)
+        if ascii_text is not None and normalized and normalized.isascii() and normalized.lower() not in ascii_text:
+            continue
         if normalized:
             text = re.sub(r"(?<!\w)" + re.escape(normalized) + r"(?!\w)", " ", text, flags=re.IGNORECASE)
+            if ascii_text is not None:
+                ascii_text = text.lower()
     return _tokens(normalized_text(text) or "")
 
 
 def has_merge_conflict(existing: list[dict], candidate: dict, method: str | None = None) -> bool:
     values = [*existing, candidate]
-
-    # Fast paths first to avoid expensive set comprehensions over all conditions
-    if len({item.get("platform_post_id") for item in values if item.get("platform_post_id")}) > 1: return True
-    if len({item["promotion"]["status"] for item in values}) > 1: return True
-    if len({media_key(item) for item in values if item["media"]}) > 1: return True
-    if len({_relationship_signature(item) for item in values}) > 1: return True
-
+    # Check the entire group, including any disagreement between older entries.
+    if len({item.get("platform_post_id") for item in values if item.get("platform_post_id")}) > 1:
+        return True
+    if len({item["promotion"]["status"] for item in values}) > 1:
+        return True
     if method != "platform_id":
-        if len({primary_author(item) for item in values if primary_author(item)}) > 1: return True
-        if len({item.get("displayed_timestamp") for item in values if item.get("displayed_timestamp")}) > 1: return True
+        if len({item.get("displayed_timestamp") for item in values if item.get("displayed_timestamp")}) > 1:
+            return True
+        if len({author for item in values if (author := primary_author(item))}) > 1:
+            return True
+    if len({media_key(item) for item in values if item["media"]}) > 1:
+        return True
+    if len({_relationship_signature(item) for item in values}) > 1:
+        return True
 
-    # Calculate expensive semantic tokens last
-    tokens = [_semantic_tokens(item) for item in values]
-    if len({t[0] for t in tokens}) > 1: return True
-    if len({t[1] for t in tokens}) > 1: return True
-
-    return False
+    # Numbers and negations both matter. Extract the pair only once per item.
+    baseline = _semantic_tokens(values[0])
+    return any(_semantic_tokens(item) != baseline for item in values[1:])
 
 
 def levenshtein(left: str, right: str) -> int:
+    if left == right:
+        return 0
+    start = 0
+    limit = min(len(left), len(right))
+    while start < limit and left[start] == right[start]:
+        start += 1
+    end = 0
+    while end < limit - start and left[-end - 1] == right[-end - 1]:
+        end += 1
+    left, right = left[start:len(left) - end], right[start:len(right) - end]
+    if not left or not right:
+        return len(left) + len(right)
     if len(left) < len(right):
         left, right = right, left
     previous = list(range(len(right) + 1))
