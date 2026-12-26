@@ -285,6 +285,61 @@ class StoreTests(unittest.TestCase):
                         Store.restore(backup, restored)
                     self.assertEqual("RESTORE_DESTINATION_EXISTS", overwrite.exception.code)
 
+    def test_restore_rejects_unusable_backups_before_creating_destination(self):
+        cases = (
+            "UPDATE meta SET value='old' WHERE key='migration_checksum'",
+            "DELETE FROM meta WHERE key='migration_checksum'",
+            "DROP TABLE meta",
+            "DROP TABLE observations",
+            "ALTER TABLE observations RENAME COLUMN observation_id TO missing_id",
+            None,
+        )
+        for index, statement in enumerate(cases):
+            with self.subTest(statement=statement):
+                backup = self.root / f"unusable-{index}.sqlite"
+                destination = self.root / "restore.sqlite"
+                if statement is None:
+                    backup.write_bytes(b"synthetic non-database input")
+                else:
+                    with Store(backup) as store:
+                        store.connection.execute(statement)
+                        store.connection.commit()
+                before = backup.read_bytes()
+                with self.assertRaises(StoreError) as failure:
+                    Store.restore(backup, destination)
+                self.assertEqual("RESTORE_VALIDATION_FAILED", failure.exception.code)
+                self.assertFalse(destination.exists())
+                self.assertEqual(before, backup.read_bytes())
+
+    def test_restore_rejects_dangling_destination_link(self):
+        backup = self.root / "valid.sqlite"
+        with Store(self.db) as store:
+            store.backup(backup, "2030-01-02")
+        destination = self.root / "link.sqlite"
+        target = self.root / "elsewhere.sqlite"
+        try:
+            destination.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("Symlink creation unavailable on this platform")
+        with self.assertRaises(StoreError) as failure:
+            Store.restore(backup, destination)
+        self.assertEqual("RESTORE_DESTINATION_EXISTS", failure.exception.code)
+        self.assertFalse(target.exists())
+        self.assertTrue(destination.is_symlink())
+
+    def test_purge_preview_lists_database_backups_without_modifying_them(self):
+        before, after = self.root / "z-before.sqlite", self.root / "a-after.sqlite"
+        with Store(self.db) as store:
+            store.backup(before, "2030-01-01")
+            session_id = store.import_envelope(self.envelope).session_id
+            store.backup(after, "2030-01-02")
+            snapshots = [path.read_bytes() for path in (before, after)]
+            preview = store.purge_preview(session_id)
+            self.assertEqual([str(after.resolve()), str(before.resolve())], preview["known_backups"])
+            self.assertIn("whole database", preview["backup_caveat"])
+            store.purge_session(session_id)
+            self.assertEqual(snapshots, [path.read_bytes() for path in (before, after)])
+
     def test_restore_rejects_symlink_when_platform_can_create_one(self):
         backup = self.root / "backup.sqlite"
         with Store(self.db) as store:

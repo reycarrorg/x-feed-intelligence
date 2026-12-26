@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -256,7 +257,18 @@ class Store:
         observations = self.connection.execute("SELECT COUNT(*) FROM observations WHERE session_id=?", (session_id,)).fetchone()[0]
         posts = self.connection.execute("SELECT COUNT(DISTINCT local_post_id) FROM post_observations JOIN observations USING(observation_id) WHERE session_id=?", (session_id,)).fetchone()[0]
         exports = [row[0] for row in self.connection.execute("SELECT export_path FROM exports WHERE session_id=? ORDER BY export_path", (session_id,))]
-        return {"session_id": session_id, "observation_count": observations, "post_count": posts, "known_exports": exports, "backup_caveat": "Older backups, snapshots, and separately exported files are not altered."}
+        backups = [row[0] for row in self.connection.execute("SELECT backup_path FROM backups ORDER BY backup_path")]
+        return {
+            "session_id": session_id,
+            "observation_count": observations,
+            "post_count": posts,
+            "known_exports": exports,
+            "known_backups": backups,
+            "backup_caveat": (
+                "These are recorded backup paths for the whole database. A listed backup may no longer "
+                "exist or contain this session. Purging does not alter backups, snapshots or separate exports."
+            ),
+        }
 
     def purge_session(self, session_id: str, *, vacuum: bool = True, free_space_override: int | None = None, inject_failure: bool = False, temp_paths: list[Path] | None = None, temp_root: Path | None = None) -> dict:
         child_ids = [row[0] for row in self.connection.execute("SELECT observation_id FROM observations WHERE session_id=?", (session_id,))]
@@ -325,24 +337,48 @@ class Store:
             raise StoreError("RESTORE_PATH_REJECTED") from None
         if backup.is_symlink() or not backup.is_file() or backup_metadata.st_size > 5_242_880_000:
             raise StoreError("RESTORE_PATH_REJECTED")
+        if destination.is_symlink():
+            raise StoreError("RESTORE_DESTINATION_EXISTS")
         backup, destination = backup.resolve(), destination.resolve()
         if destination.exists():
             raise StoreError("RESTORE_DESTINATION_EXISTS")
         if not _is_local_path(destination):
             raise StoreError("RESTORE_PATH_REJECTED")
-        # Escape Windows drive paths and URI-sensitive filename characters.
-        source = sqlite3.connect(f"{backup.as_uri()}?mode=ro", uri=True)
+        # Keep validation and the copy on one read snapshot. Path.as_uri escapes
+        # native Windows paths and URI-sensitive filename characters.
         try:
-            integrity = source.execute("PRAGMA integrity_check").fetchone()[0]
-            app_id = source.execute("PRAGMA application_id").fetchone()[0]
-            version = source.execute("PRAGMA user_version").fetchone()[0]
-            if integrity != "ok" or app_id != APPLICATION_ID or version != SCHEMA_VERSION:
-                raise StoreError("RESTORE_VALIDATION_FAILED")
-            target = sqlite3.connect(destination)
-            try:
-                source.backup(target)
-            finally:
-                target.close()
-        finally:
-            source.close()
+            with closing(sqlite3.connect(f"{backup.as_uri()}?mode=ro", uri=True)) as source:
+                source.execute("BEGIN")
+                integrity = source.execute("PRAGMA integrity_check").fetchone()[0]
+                app_id = source.execute("PRAGMA application_id").fetchone()[0]
+                version = source.execute("PRAGMA user_version").fetchone()[0]
+                if integrity != "ok" or app_id != APPLICATION_ID or version != SCHEMA_VERSION:
+                    raise StoreError("RESTORE_VALIDATION_FAILED")
+                # Version markers alone can survive an incomplete migration. Compare
+                # the actual schema against an empty database built by this version.
+                schema = "SELECT type, name, sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY type, name"
+                with closing(sqlite3.connect(":memory:")) as expected:
+                    expected.executescript(MIGRATION_SQL)
+                    if source.execute(schema).fetchall() != expected.execute(schema).fetchall():
+                        raise StoreError("RESTORE_VALIDATION_FAILED")
+                if source.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise StoreError("RESTORE_VALIDATION_FAILED")
+                checksum = source.execute("SELECT value FROM meta WHERE key='migration_checksum'").fetchone()
+                if checksum is None or checksum[0] != MIGRATION_CHECKSUM:
+                    raise StoreError("RESTORE_VALIDATION_FAILED")
+                # Another restore may have claimed this name while we were validating.
+                try:
+                    destination.touch(exist_ok=False, mode=0o600)
+                except FileExistsError:
+                    raise StoreError("RESTORE_DESTINATION_EXISTS") from None
+                except OSError:
+                    raise StoreError("RESTORE_PATH_REJECTED") from None
+                try:
+                    with closing(sqlite3.connect(destination)) as target:
+                        source.backup(target)
+                except sqlite3.Error:
+                    destination.unlink(missing_ok=True)
+                    raise StoreError("RESTORE_COPY_FAILED") from None
+        except sqlite3.Error:
+            raise StoreError("RESTORE_VALIDATION_FAILED") from None
         return {"status": "RESTORED_ISOLATED_COPY", "sha256": _sha256(destination)}
