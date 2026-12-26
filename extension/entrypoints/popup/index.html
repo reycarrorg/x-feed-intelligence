@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>X Feed Intelligence</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main id="app">
+      <header class="header">
+        <div class="brand">
+          <img class="logo" src="/icon-32.png" alt="" width="28" height="28" />
+          <div>
+            <h1>X Feed Intelligence</h1>
+            <p class="subtitle">Local · Read-only</p>
+          </div>
+        </div>
+        <span id="state-pill" class="pill" data-tone="ready" role="status" aria-live="polite">
+          <span class="pill-dot" aria-hidden="true"></span>
+          <span id="state-label">Ready</span>
+        </span>
+      </header>
+
+      <section id="onboarding" class="card onboarding" aria-labelledby="onboarding-title" hidden>
+        <div class="onboarding-head">
+          <h2 id="onboarding-title">Capture &amp; review on your terms</h2>
+          <button id="onboarding-skip" type="button" class="link-btn">Skip</button>
+        </div>
+        <ul class="onboarding-list">
+          <li><strong>Quick feeds &amp; auto-scroll.</strong> Jump between For You, History, Likes, Bookmarks, AI, or Education and press Start.</li>
+          <li><strong>ChatGPT-ready exports.</strong> Saves sequential timestamped JSON files strictly on your device.</li>
+          <li><strong>Batch review queue.</strong> Import ChatGPT recommendations into <strong>Actions</strong> and confirm each item yourself on X.</li>
+        </ul>
+        <div class="onboarding-actions">
+          <button id="onboarding-demo" type="button" class="btn primary">Try offline demo</button>
+          <button id="onboarding-done" type="button" class="btn secondary">Continue</button>
+        </div>
+      </section>
+
+      <nav id="tab-bar" class="tab-bar" role="tablist" aria-label="XFI sections">
+        <button id="tab-capture" type="button" class="tab-btn" role="tab" aria-selected="true" aria-controls="panel-capture">Capture</button>
+        <button id="tab-actions" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-actions">Actions <span id="actions-count-pill" class="tab-badge" hidden>0</span></button>
+        <button id="tab-settings" type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-settings">Settings</button>
+      </nav>
+
+      <!-- CAPTURE TAB -->
+      <section id="panel-capture" class="tab-panel" role="tabpanel" aria-labelledby="tab-capture">
+        <section id="status-card" class="card status-card" aria-live="polite">
+          <div class="status-top">
+            <h2 id="status-title">Checking tab…</h2>
+            <div class="badge-group">
+              <span id="source-badge" class="source-badge" hidden>fyp</span>
+              <span id="timer-badge" class="pending-badge" hidden>00:00</span>
+              <span id="pending-badge" class="pending-badge" hidden>Saving…</span>
+            </div>
+          </div>
+          <p id="status-detail" class="detail">Inspecting the active browser tab.</p>
+          <p id="schedule-note" class="notice info" hidden></p>
+          <p id="recovery-note" class="notice info" hidden></p>
+          <p id="review-note" class="notice info" hidden></p>
+          <p id="warning-note" class="notice warn" hidden></p>
+        </section>
+
+        <section id="feedback" class="feedback" data-tone="info" role="status" aria-live="polite" hidden></section>
+
+        <section id="counts-section" class="counts-wrap" aria-label="Capture counters">
+          <div class="counts-hero">
+            <div class="count-card">
+              <strong id="distinct-count">0</strong>
+              <span>Distinct posts</span>
+            </div>
+            <div class="count-card">
+              <strong id="repeat-count">0</strong>
+              <span>Repeat sightings</span>
+            </div>
+            <div class="count-card">
+              <strong id="ppm-count">—</strong>
+              <span>Posts / min</span>
+            </div>
+          </div>
+          <div class="counts-meta" aria-label="Post breakdown">
+            <span>Organic <strong id="organic-count">0</strong></span>
+            <span aria-hidden="true">·</span>
+            <span>Promoted <strong id="promoted-count">0</strong></span>
+            <span aria-hidden="true">·</span>
+            <span>Review <strong id="review-count">0</strong></span>
+            <span id="part-wrap" hidden><span aria-hidden="true"> · </span>Part <strong id="part-number">1</strong></span>
+            <span id="continuous-chip" class="mini-chip" hidden>Continuous</span>
+          </div>
+          <div class="timestamps">
+            <span>Auto-stop: <strong id="auto-stop-label">No limit (8h max)</strong></span>
+            <span>Last saved: <strong id="last-saved">Not saved yet</strong></span>
+            <span id="last-export-wrap" hidden>Last export: <strong id="last-export">—</strong></span>
+          </div>
+        </section>
+
+        <section class="actions" aria-label="Primary actions">
+          <button id="primary-action" type="button" class="btn primary wide">Loading…</button>
+          <div id="secondary-actions" class="secondary-row" hidden>
+            <button id="secondary-scroll" type="button" class="btn secondary" hidden>Stop scroll</button>
+            <button id="secondary-export" type="button" class="btn secondary" hidden>Export JSON</button>
+            <button id="secondary-stop" type="button" class="btn secondary" hidden>Stop</button>
+            <button id="secondary-demo" type="button" class="btn secondary" hidden>Try demo</button>
+            <button id="secondary-new" type="button" class="btn secondary" hidden>New capture</button>
+          </div>
+          <div id="speed-control" class="card speed-card" hidden>
+            <div class="slider-head">
+              <label for="scroll-rate-setting" class="label">Scroll speed</label>
+              <output id="scroll-rate-value" for="scroll-rate-setting" class="slider-value">360 px/s</output>
+            </div>
+            <input id="scroll-rate-setting" class="slider" type="range" min="40" max="2000" step="20" value="360" />
+            <div class="speed-presets" role="group" aria-label="Scroll speed presets">
+              <button type="button" class="preset-btn" data-rate="180">Slow</button>
+              <button type="button" class="preset-btn" data-rate="360">Normal</button>
+              <button type="button" class="preset-btn" data-rate="720">Fast</button>
+              <button type="button" class="preset-btn" data-rate="1200">Turbo</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card feeds-card" aria-label="Quick feed switcher">
+          <div class="feeds-head">
+            <h3>Quick feeds</h3>
+            <span class="feeds-sub">Labels exported files</span>
+          </div>
+          <div id="feeds-grid" class="feeds-grid"></div>
+        </section>
+      </section>
+
+      <!-- ACTIONS (CHATGPT REVIEW QUEUE) TAB -->
+      <section id="panel-actions" class="tab-panel" role="tabpanel" aria-labelledby="tab-actions" hidden>
+        <section class="card">
+          <div class="feeds-head">
+            <h2>Review queue</h2>
+            <button id="copy-template-btn" type="button" class="link-btn">Copy ChatGPT template</button>
+          </div>
+          <p class="detail">Paste ChatGPT’s <code>xfi_recommendations_v1</code> JSON below to batch-review posts and accounts. You confirm every action yourself on X.</p>
+          <textarea id="rec-input" class="rec-input" rows="4" placeholder='{"format":"xfi_recommendations_v1","recommendations":[...]}'></textarea>
+          <div class="rec-import-row">
+            <button id="rec-import-btn" type="button" class="btn primary compact">Import JSON</button>
+            <label class="btn secondary compact file-btn">
+              Load .json
+              <input id="rec-file-input" type="file" accept=".json,application/json" hidden />
+            </label>
+          </div>
+          <p id="rec-feedback" class="hint" role="status" aria-live="polite"></p>
+        </section>
+
+        <section class="rec-toolbar">
+          <div id="rec-filters" class="rec-filters" role="group" aria-label="Filter recommendations">
+            <button type="button" class="filter-chip" data-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="filter-chip" data-filter="follow">Follow</button>
+            <button type="button" class="filter-chip" data-filter="like">Like</button>
+            <button type="button" class="filter-chip" data-filter="repost">Repost</button>
+            <button type="button" class="filter-chip" data-filter="mute">Mute</button>
+            <button type="button" class="filter-chip" data-filter="block">Block</button>
+            <button type="button" class="filter-chip" data-filter="read">Read</button>
+          </div>
+          <div class="rec-meta-row">
+            <span id="rec-summary">0 items</span>
+            <div class="rec-clear-btns">
+              <button id="rec-clear-done" type="button" class="link-btn">Clear reviewed</button>
+              <button id="rec-clear-all" type="button" class="link-btn">Clear all</button>
+            </div>
+          </div>
+        </section>
+
+        <div id="rec-list" class="rec-list"></div>
+      </section>
+
+      <!-- SETTINGS TAB -->
+      <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+        <section class="card settings-panel">
+          <div class="setting-group">
+            <h3>Feeds &amp; @handle</h3>
+            <div class="inline-field">
+              <label for="x-handle-setting" class="label">Your @handle</label>
+              <input id="x-handle-setting" type="text" maxlength="16" placeholder="for Likes & History" class="select-input handle-input" spellcheck="false" autocomplete="off" />
+            </div>
+            <div class="col-grid">
+              <input id="col1-label-setting" type="text" maxlength="18" value="AI" class="select-input" aria-label="Custom column 1 label" />
+              <input id="col1-url-setting" type="url" class="select-input" aria-label="Custom column 1 URL" placeholder="https://x.com/..." spellcheck="false" />
+              <input id="col2-label-setting" type="text" maxlength="18" value="Education" class="select-input" aria-label="Custom column 2 label" />
+              <input id="col2-url-setting" type="url" class="select-input" aria-label="Custom column 2 URL" placeholder="https://x.com/..." spellcheck="false" />
+            </div>
+            <button id="save-feeds-btn" type="button" class="btn secondary compact">Save feeds</button>
+          </div>
+
+          <div class="setting-group section-divider">
+            <h3>Export</h3>
+            <label for="export-subfolder" class="label">Subfolder (inside Downloads)</label>
+            <div class="input-row">
+              <input id="export-subfolder" type="text" maxlength="40" value="XFI" spellcheck="false" autocomplete="off" />
+              <button id="save-folder" type="button" class="btn secondary compact">Save</button>
+            </div>
+            <p class="hint">Example: <code id="filename-preview">xfi-fyp-2026-12-19_02-00-0001.json</code></p>
+            <p class="hint">Browsers block direct absolute paths (like D:\…). Point Downloads to your Drive folder or create a folder junction to save directly there.</p>
+          </div>
+
+          <div class="setting-group section-divider">
+            <h3>Capture &amp; continuous mode</h3>
+            <label class="checkbox-row">
+              <input id="auto-scroll-setting" type="checkbox" checked />
+              <span>Auto-scroll when capture starts</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="background-setting" type="checkbox" />
+              <span>Keep capturing &amp; scrolling while unfocused or hidden</span>
+            </label>
+            <p class="hint">Browsers may throttle hidden tabs. Honestly tagged as <code>background_scroll</code>.</p>
+            <label class="checkbox-row">
+              <input id="refresh-start-setting" type="checkbox" />
+              <span>Refresh x.com tab before starting a new capture</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="continuous-setting" type="checkbox" />
+              <span>Continuous mode (auto-save batch &amp; keep scrolling)</span>
+            </label>
+            <div class="inline-field">
+              <label for="batch-size-setting" class="label">Batch size</label>
+              <select id="batch-size-setting" class="select-input">
+                <option value="50">50 posts</option>
+                <option value="100">100 posts</option>
+                <option value="250">250 posts</option>
+                <option value="500" selected>500 posts</option>
+                <option value="1000">1,000 posts</option>
+                <option value="1500">1,500 posts</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="setting-group section-divider">
+            <h3>Timers &amp; schedule</h3>
+            <div class="inline-field">
+              <label for="duration-setting" class="label">Stop after</label>
+              <select id="duration-setting" class="select-input">
+                <option value="0">No limit (8h max)</option>
+                <option value="5">5 minutes</option>
+                <option value="15">15 minutes</option>
+                <option value="30">30 minutes</option>
+                <option value="60">60 minutes</option>
+                <option value="120">120 minutes</option>
+              </select>
+            </div>
+            <label class="checkbox-row">
+              <input id="duration-export-setting" type="checkbox" checked />
+              <span>Auto-export JSON when timer ends</span>
+            </label>
+            <div class="inline-field">
+              <select id="countdown-minutes" class="select-input" aria-label="Auto-start countdown minutes">
+                <option value="1">Start in 1 min</option>
+                <option value="5" selected>Start in 5 min</option>
+                <option value="15">Start in 15 min</option>
+                <option value="30">Start in 30 min</option>
+              </select>
+              <button id="countdown-start-btn" type="button" class="btn secondary compact">Arm timer</button>
+            </div>
+            <div id="schedule-active-row" class="schedule-active-row" hidden>
+              <span id="schedule-active-text"></span>
+              <button id="schedule-cancel-btn" type="button" class="link-btn">Cancel</button>
+            </div>
+            <div class="inline-field">
+              <label class="checkbox-row">
+                <input id="daily-enabled-setting" type="checkbox" />
+                <span>Daily at</span>
+              </label>
+              <input id="daily-time-setting" type="time" value="09:00" class="select-input" aria-label="Daily scheduled start time" />
+            </div>
+            <label class="checkbox-row">
+              <input id="daily-open-tab-setting" type="checkbox" />
+              <span>Open x.com tab if none is open</span>
+            </label>
+            <p class="hint">Timers run only while this browser is open and your PC is awake.</p>
+          </div>
+
+          <label class="checkbox-row section-divider">
+            <input id="badge-setting" type="checkbox" checked />
+            <span>Show status badge on x.com while active</span>
+          </label>
+
+          <p id="settings-feedback" class="hint" role="status" aria-live="polite"></p>
+
+          <div class="settings-links">
+            <button id="open-demo-settings" type="button" class="btn secondary compact">Open offline demo</button>
+            <button id="show-intro" type="button" class="btn secondary compact">Show intro</button>
+            <button id="revoke-access" type="button" class="btn secondary compact" hidden>Revoke x.com access</button>
+          </div>
+
+          <div class="clear-section">
+            <button id="clear-data-trigger" type="button" class="btn danger-outline compact wide">Clear local data…</button>
+            <div id="clear-confirm" class="clear-confirm" role="alertdialog" aria-labelledby="clear-confirm-text" hidden>
+              <p id="clear-confirm-text">Erase captured posts and session history stored in this browser? Already-exported JSON files in your Downloads folder stay on your device.</p>
+              <div class="confirm-row">
+                <button id="clear-cancel" type="button" class="btn secondary compact">Cancel</button>
+                <button id="clear-confirm-btn" type="button" class="btn danger compact">Yes, clear data</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="privacy-note">
+            <h3>What stays on your device</h3>
+            <ul>
+              <li>Captures, recommendations, settings, and export history stay strictly in this browser profile.</li>
+              <li>Exported JSON files are never deleted automatically.</li>
+              <li>Zero automated likes, follows, reposts, mutes, blocks, stealth spoofing, cookies, tokens, analytics, or uploads.</li>
+            </ul>
+            <p id="diagnostic-line" class="diagnostic" hidden></p>
+          </div>
+        </section>
+      </section>
+
+      <footer class="footer">
+        <span class="footer-ver">XFI v0.8.0</span>
+        <button id="footer-demo" type="button" class="link-btn">Offline demo</button>
+      </footer>
+    </main>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
