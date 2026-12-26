@@ -209,6 +209,44 @@ describe('consumer collector reliability', () => {
     expect(parsed.collection_events.at(-1)?.event_code).toBe('LOGIN_SURFACE');
   });
 
+  it('bounds nested scrolling and stops movement after 30 seconds with no new observations', async () => {
+    const { LiveCollector } = await import('../entrypoints/collector.content');
+    const collector = new LiveCollector();
+    await collector.ready();
+    const feed = document.createElement('main');
+    feed.style.overflowY = 'auto';
+    Object.defineProperties(feed, {
+      clientHeight: { configurable: true, value: 600 },
+      scrollHeight: { configurable: true, value: 100000 },
+      scrollTop: { configurable: true, writable: true, value: 0 },
+    });
+    const scrollBy = vi.fn(({ top }: { top: number }) => { feed.scrollTop += top; });
+    Object.defineProperty(feed, 'scrollBy', { value: scrollBy });
+    feed.append(makeTweet('610001', 'Nested scrolling.'));
+    document.body.append(feed);
+    vi.useFakeTimers();
+    try {
+      await collector.start();
+      expect(collector.status().autoScroll).toBe(false);
+      expect(collector.startScroll(2000).ok).toBe(true);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(feed.scrollTop).toBeGreaterThan(0);
+      expect(scrollBy.mock.calls.every(([step]) => step.top > 0 && step.top <= 160)).toBe(true);
+      // Simulate a suspended event loop without dispatching thousands of frames.
+      vi.setSystemTime(Date.now() + 31000);
+      await vi.advanceTimersByTimeAsync(550);
+      expect(collector.status()).toMatchObject({
+        state: 'CAPTURING', autoScroll: false, scrollPauseReason: 'AUTO_SCROLL_NO_PROGRESS',
+      });
+      const stopped = feed.scrollTop;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(feed.scrollTop).toBe(stopped);
+    } finally {
+      await collector.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it('starts foreground auto-scroll on Start, ignores pointermove, stops on wheel or hidden tab, and exports assisted_scroll', async () => {
     const feed = document.createElement('main');
     feed.style.overflowY = 'auto';

@@ -12,10 +12,10 @@ beforeEach(() => {
 });
 
 describe('saved extension settings', () => {
-  it('defaults to foreground auto-scroll on start (360 px/s), continuous off, background off, timers off, XFI folder, badge on', async () => {
+  it('defaults to manual scrolling (360 px/s when enabled), continuous off, background off, timers off, XFI folder, badge on', async () => {
     const { DEFAULT_SETTINGS, getSettings } = await import('../lib/settings');
     expect(DEFAULT_SETTINGS).toEqual({
-      autoScrollOnStart: true,
+      autoScrollOnStart: false,
       scrollRate: 360,
       backgroundCapture: false,
       refreshBeforeStart: false,
@@ -36,6 +36,14 @@ describe('saved extension settings', () => {
       col2Url: 'https://x.com/search?q=education+OR+learning&src=typed_query&f=live',
     });
     expect(await getSettings()).toEqual(DEFAULT_SETTINGS);
+  });
+
+  it('starts assisted scrolling only for an explicit saved boolean true', async () => {
+    const { getSettings } = await import('../lib/settings');
+    for (const value of [undefined, null, false, 'true', 'false', 1, {}, true]) {
+      mocks.get.mockResolvedValue({ xfi_settings_v1: { autoScrollOnStart: value } });
+      expect((await getSettings()).autoScrollOnStart).toBe(value === true);
+    }
   });
 
   it('migrates legacy scroll rate and falls back safely for unsafe folder, duration, time, batch size, and URLs', async () => {
@@ -73,6 +81,7 @@ describe('saved extension settings', () => {
     const { saveSettings } = await import('../lib/settings');
     const saved = await saveSettings({ onboardingDone: true, backgroundCapture: true, durationMinutes: 30, continuousMode: true, batchSize: 250 });
     expect(saved).toMatchObject({
+      autoScrollOnStart: true,
       exportSubfolder: 'SavedResearch',
       onboardingDone: true,
       backgroundCapture: true,
