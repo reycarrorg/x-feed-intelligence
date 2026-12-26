@@ -165,6 +165,7 @@ export class LiveCollector {
       }) as {
         snapshot?: CollectorSessionSnapshot | null;
         blocked?: boolean;
+        localBackupFailed?: boolean;
         clearedRevision?: number;
         failure?: { sessionId: string; revision: number };
       };
@@ -194,6 +195,7 @@ export class LiveCollector {
         return;
       }
       this.committedSnapshot = structuredClone(snapshot);
+      this.localBackupFailed = reply?.localBackupFailed === true;
       this.state = snapshot.state;
       this.revision = Math.max(this.revision, snapshot.revision);
       this.observations = snapshot.observations as Observation[];

@@ -458,7 +458,7 @@ function renderView(): void {
     }
     if (status.localBackupFailed) {
       el.warningNote.hidden = false;
-      el.warningNote.textContent = 'Restart backup reached its size limit. Export JSON now to keep this capture safe.';
+      el.warningNote.textContent = 'This capture may be missing from the restart backup. Export JSON now to keep this capture safe.';
     }
 
     const diagParts = [`state=${status.state}`, `src=${slug}`];
