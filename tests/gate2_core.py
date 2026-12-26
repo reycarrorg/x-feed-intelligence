@@ -11,10 +11,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+from xfi import canonical
 from xfi.analysis import aggregate_authors, analyze_posts, build_model_handoff, validate_analysis
 from xfi.canonical import canonical_bytes, canonicalize, digest, local_post_id, pretty_bytes, primary_author
 from xfi.errors import StoreError, ValidationError
@@ -48,6 +50,44 @@ def rekey_session(envelope: dict, session_id: str) -> dict:
             media["provenance_ids"] = [provenance_map.get(item, item) for item in media.get("provenance_ids", [])]
     value["content_digest"] = digest(value)
     return value
+
+
+class CanonicalRegressionTests(unittest.TestCase):
+    def test_conflicts_include_prior_disagreements_and_both_token_fields(self):
+        base = load("dom-session.json")["observations"][0]
+        other = dict(base, platform_post_id="2")
+        item = dict(base, platform_post_id="1", visible_text="not 12345")
+        with patch.object(canonical, "_semantic_tokens", side_effect=AssertionError):
+            self.assertTrue(canonical.has_merge_conflict([item, other], item))
+        with patch.object(canonical, "_semantic_tokens", wraps=canonical._semantic_tokens) as tokens:
+            self.assertFalse(canonical.has_merge_conflict([item], item))
+            self.assertEqual(2, tokens.call_count)
+        for text in ("not 54321", "12345"):
+            self.assertTrue(canonical.has_merge_conflict([item], dict(item, visible_text=text)))
+
+    def test_structured_names_preserve_unicode_and_longest_match(self):
+        item = {"relationships": [], "promotion": {"status": "unknown"}}
+        for text, names, expected in [
+            ("i 123", ["İ 123"], ((), ())),
+            ("not foo 12345", ["not foo", "foo 12345"], ((), ("not",))),
+            ("x123 45", ["123"], (("123", "45"), ())),
+        ]:
+            authors = [{"display_name": name} for name in names]
+            self.assertEqual(expected, canonical._semantic_tokens(dict(item, authors=authors, visible_text=text)))
+
+    def test_distances_across_common_edges(self):
+        for a, b, expected in [("", "", 0), ("x", "", 1), ("aa", "aaa", 1),
+                               ("α🙂z", "αz", 1), ("kitten", "sitting", 3),
+                               ("a" * 2000 + "z", "a" * 2000 + "xy", 2)]:
+            self.assertEqual(expected, canonical.levenshtein(a, b))
+            self.assertEqual(expected, canonical.levenshtein(b, a))
+
+    def test_digest_omits_only_root_field_and_preserves_input(self):
+        value = {"content_digest": "old", "nested": [{"content_digest": "keep"}]}
+        original = copy.deepcopy(value)
+        self.assertEqual(digest(value), digest({"nested": value["nested"]}))
+        self.assertNotEqual(digest(value), digest({"nested": [{}]}))
+        self.assertEqual(original, value)
 
 
 class ValidatorTests(unittest.TestCase):
