@@ -134,7 +134,9 @@ describe('tab session storage ordering', () => {
     mocks.set.mockImplementationOnce(async () => { throw new Error('quota'); });
     expect(await send({ type: 'XFI_SESSION_WRITE', snapshot: snapshot(1) })).toMatchObject({ error: 'SESSION_STORAGE_WRITE_FAILED' });
     await send({ type: 'XFI_SESSION_FAIL_CLOSED', revision: 2, sessionId: 'session-a' });
-    expect(await send({ type: 'XFI_SESSION_READ' })).toEqual({ snapshot: null, blocked: true });
+    expect(await send({ type: 'XFI_SESSION_READ' })).toEqual({
+      snapshot: null, blocked: true, failure: { sessionId: 'session-a', revision: 2 },
+    });
   });
 
   it('recreates its event page and still rejects an old revision from stored state', async () => {

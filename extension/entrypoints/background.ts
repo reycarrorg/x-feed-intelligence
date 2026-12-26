@@ -701,11 +701,16 @@ export default defineBackground(() => {
                 });
               } catch { return { snapshot, blocked: true }; }
             }
-            if (failed && snapshot?.sessionId === failed.sessionId) return { snapshot, blocked: true };
-            if (failed && !snapshot && (!(items[key] as SessionTombstone | undefined)?.cleared || (items[key] as SessionTombstone).revision < failed.revision)) {
-              return { snapshot: null, blocked: true };
+            if (snapshot) {
+              return failed?.sessionId === snapshot.sessionId ? { snapshot, blocked: true, failure: failed } : { snapshot };
             }
-            return { snapshot };
+            const tombstone = items[key] as SessionTombstone | undefined;
+            if (tombstone?.cleared === true && Number.isSafeInteger(tombstone.revision) &&
+                tombstone.revision > 0 && (!failed || tombstone.revision >= failed.revision)) {
+              // Keep rejecting delayed writes, but let a reloaded page start above the discard revision.
+              return { snapshot: null, clearedRevision: tombstone.revision };
+            }
+            return failed ? { snapshot: null, blocked: true, failure: failed } : { snapshot: null };
           } catch { return { snapshot: null, blocked: true }; }
         });
       }
