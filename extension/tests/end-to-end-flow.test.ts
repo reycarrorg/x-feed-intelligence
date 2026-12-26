@@ -156,6 +156,56 @@ beforeEach(() => {
 });
 
 describe('end-to-end popup -> background -> collector -> verified export', () => {
+  const sender = { id: 'xfi-test', tab: { id: 7 } };
+  const popup = { id: 'xfi-test', url: 'moz-extension://xfi-test/popup.html' };
+  const snapshot = {
+    sessionId: 'synthetic-session', revision: 1, state: 'STOPPED',
+    observations: [{ observation_id: 'one', platform_post_id: '123' }], events: [],
+    startedAt: 1000, stoppedAt: 2000, stopCode: null,
+    promotionCounts: { organic: 1, promoted: 0, ambiguous: 0 },
+  };
+  const owner = { clientId: 'first', documentStartedAt: 1 };
+  const write = { type: 'XFI_SESSION_WRITE', ...owner, snapshot };
+
+  it('drains a delayed cross-tab write before acknowledging a global clear', async () => {
+    await import('../entrypoints/background');
+    const { browser } = await import('wxt/browser');
+    const send = bus.bgListener!;
+    await send({ type: 'XFI_SESSION_READ', ...owner }, sender);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    vi.mocked(browser.storage.session.set).mockImplementationOnce(async (values) => {
+      for (const [key, value] of Object.entries(values)) bus.sessionData.set(key, value);
+      await gate;
+    });
+    const first = send(write, sender);
+    await vi.waitFor(() => expect(bus.sessionData.has('xfi_tab_session_v1_7')).toBe(true));
+    const clearing = send({ type: 'XFI_CLEAR_LOCAL_DATA' }, popup);
+    const late = send({ ...write, snapshot: { ...snapshot, revision: 2 } }, sender);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    release();
+    expect(await first).toMatchObject({ ok: true });
+    expect(await clearing).toEqual({ ok: true });
+    expect(await late).toMatchObject({ ok: false, error: 'SESSION_OWNER_CHANGED' });
+    expect(bus.sessionData.size).toBe(0);
+    expect(await send({ type: 'XFI_GET_OVERVIEW' }, popup)).toMatchObject({ recovery: null });
+  });
+
+  it('keeps a failed restart backup visible on refresh without blocking export', async () => {
+    await import('../entrypoints/background');
+    const { browser } = await import('wxt/browser');
+    const { LiveCollector } = await import('../entrypoints/collector.content');
+    const send = bus.bgListener!;
+    await send({ type: 'XFI_GET_OVERVIEW' }, popup);
+    await send({ type: 'XFI_SESSION_READ', ...owner }, sender);
+    vi.mocked(browser.storage.local.set).mockRejectedValueOnce(new Error('quota'));
+    expect(await send(write, sender)).toMatchObject({ ok: true, localBackupFailed: true });
+    const page = new LiveCollector();
+    await page.ready();
+    expect(page.status()).toMatchObject({ state: 'STOPPED', observationCount: 1, localBackupFailed: true });
+    expect((await page.exportPacket()).ok).toBe(true);
+  });
+
   it('captures distinct & repeat posts, pauses, stops, exports schema-valid JSON, and keeps digest intact', async () => {
     await import('../entrypoints/background');
     const { LiveCollector } = await import('../entrypoints/collector.content');

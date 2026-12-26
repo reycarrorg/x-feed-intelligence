@@ -67,8 +67,8 @@ describe('page-refresh reconnect', () => {
     expect(mocks.sendMessage).toHaveBeenCalledTimes(1);
   });
 
-  it('restores a blocked snapshot for export but never resumes capture', async () => {
-    const snapshot = { revision: 3, state: 'CAPTURING', sessionId: 'safe-session',
+  it.each(['CAPTURING', 'ROLLING_OVER'])('restores a blocked %s snapshot for export without writing or resuming capture', async (state) => {
+    const snapshot = { revision: 3, state, sessionId: 'safe-session',
       observations: [{ observation_id: 'safe-post', session_id: 'safe-session', promotion: { status: 'organic' } }],
       events: [], startedAt: Date.now() - 1000, stoppedAt: null, stopCode: null,
       ambiguousCount: 0, promotionCounts: { organic: 1, promoted: 0, ambiguous: 0 }, observationBytes: 100,

@@ -16,6 +16,7 @@ MAX_PACKET_BYTES = 5_242_880
 MAX_LIVE_PACKET_BYTES = 134_217_728  # Legacy v2 packets remain readable; new capture limit is 15 MiB.
 MAX_DEPTH = 64
 SUPPORTED_SCHEMA_VERSIONS = {"1.0.0": "v1", "2.0.0": "v2"}
+INVALID_UNICODE = re.compile(r"[\ud800-\udfff]")
 SENSITIVE_KEYS = re.compile(r"(?i)(authorization|auth[_-]?token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|bearer|cookie|csrf|password|session[_-]?(?:token|storage)|local[_-]?storage|browser[_-]?profile|direct[_-]?messages?|notifications?|payment|har)")
 SECRET_VALUES = re.compile(r"(?i)(?:bearer\s+[a-z0-9._-]{12,}|-----BEGIN(?: [A-Z]+)* PRIVATE KEY-----)")
 
@@ -39,7 +40,7 @@ def _has_invalid_unicode(value: object) -> bool:
     if isinstance(value, list):
         return any(_has_invalid_unicode(child) for child in value)
     if isinstance(value, str):
-        return any(0xD800 <= ord(character) <= 0xDFFF for character in value)
+        return INVALID_UNICODE.search(value) is not None
     return False
 
 

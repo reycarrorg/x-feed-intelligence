@@ -105,6 +105,46 @@ beforeEach(() => {
 });
 
 describe('consumer popup experience', () => {
+  it('distinguishes in-flight saves from failed writes and keeps the saved count exportable', async () => {
+    const status: CollectorStatus = {
+      ...baseStatus, state: 'CAPTURING', sessionId: 'quota-session', observationCount: 1, totalObservationCount: 1,
+      pendingObservationCount: 1, pendingChanges: true,
+    };
+    mocks.sendMessage.mockResolvedValue({ ok: true, status });
+    await import('../entrypoints/popup/main');
+    const badge = document.querySelector<HTMLElement>('#pending-badge')!;
+    await vi.waitFor(() => expect(badge.textContent).toBe('1 saving…'));
+    expect(badge.hidden).toBe(false);
+
+    status.pendingState = 'ERROR';
+    status.pendingPersistenceFailure = true;
+    tick();
+    await vi.waitFor(() => expect(badge.textContent).toBe('1 unsaved'));
+    expect(badge.hidden).toBe(false);
+    expect(document.querySelector('#distinct-count')?.textContent).toBe('1');
+    expect(document.querySelector('#primary-action')?.textContent).toBe('Export saved posts');
+
+    status.state = 'ERROR';
+    status.pendingState = null;
+    status.pendingPersistenceFailure = false;
+    status.pendingChanges = false;
+    status.hardStopCode = 'RETENTION_FAILURE';
+    tick();
+    await vi.waitFor(() => expect(document.querySelector('#diagnostic-line')?.textContent).toContain('RETENTION_FAILURE'));
+    expect(badge.textContent).toBe('1 unsaved');
+    expect(document.querySelector('#distinct-count')?.textContent).toBe('1');
+    expect(document.querySelector('#primary-action')?.textContent).toBe('Export saved posts');
+  });
+
+  it('does not show a saving badge for a failed state change without new posts', async () => {
+    mocks.sendMessage.mockResolvedValue({ ok: true, status: {
+      ...baseStatus, state: 'CAPTURING', pendingState: 'ERROR', pendingChanges: true, pendingPersistenceFailure: true,
+    } });
+    await import('../entrypoints/popup/main');
+    await vi.waitFor(() => expect(document.querySelector('#state-label')?.textContent).toBe('Needs attention'));
+    expect(document.querySelector<HTMLElement>('#pending-badge')!.hidden).toBe(true);
+  });
+
   it('shows skippable first-run onboarding and opens the offline demo without X permission', async () => {
     mocks.localData.set('xfi_settings_v1', { exportSubfolder: 'XFI', showPageBadge: true, onboardingDone: false });
     mocks.contains.mockResolvedValue(false);

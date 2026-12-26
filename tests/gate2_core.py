@@ -11,10 +11,12 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+from xfi import canonical
 from xfi.analysis import aggregate_authors, analyze_posts, build_model_handoff, validate_analysis
 from xfi.canonical import canonical_bytes, canonicalize, digest, local_post_id, pretty_bytes, primary_author
 from xfi.errors import StoreError, ValidationError
@@ -48,6 +50,44 @@ def rekey_session(envelope: dict, session_id: str) -> dict:
             media["provenance_ids"] = [provenance_map.get(item, item) for item in media.get("provenance_ids", [])]
     value["content_digest"] = digest(value)
     return value
+
+
+class CanonicalRegressionTests(unittest.TestCase):
+    def test_conflicts_include_prior_disagreements_and_both_token_fields(self):
+        base = load("dom-session.json")["observations"][0]
+        other = dict(base, platform_post_id="2")
+        item = dict(base, platform_post_id="1", visible_text="not 12345")
+        with patch.object(canonical, "_semantic_tokens", side_effect=AssertionError):
+            self.assertTrue(canonical.has_merge_conflict([item, other], item))
+        with patch.object(canonical, "_semantic_tokens", wraps=canonical._semantic_tokens) as tokens:
+            self.assertFalse(canonical.has_merge_conflict([item], item))
+            self.assertEqual(2, tokens.call_count)
+        for text in ("not 54321", "12345"):
+            self.assertTrue(canonical.has_merge_conflict([item], dict(item, visible_text=text)))
+
+    def test_structured_names_preserve_unicode_and_longest_match(self):
+        item = {"relationships": [], "promotion": {"status": "unknown"}}
+        for text, names, expected in [
+            ("i 123", ["İ 123"], ((), ())),
+            ("not foo 12345", ["not foo", "foo 12345"], ((), ("not",))),
+            ("x123 45", ["123"], (("123", "45"), ())),
+        ]:
+            authors = [{"display_name": name} for name in names]
+            self.assertEqual(expected, canonical._semantic_tokens(dict(item, authors=authors, visible_text=text)))
+
+    def test_distances_across_common_edges(self):
+        for a, b, expected in [("", "", 0), ("x", "", 1), ("aa", "aaa", 1),
+                               ("α🙂z", "αz", 1), ("kitten", "sitting", 3),
+                               ("a" * 2000 + "z", "a" * 2000 + "xy", 2)]:
+            self.assertEqual(expected, canonical.levenshtein(a, b))
+            self.assertEqual(expected, canonical.levenshtein(b, a))
+
+    def test_digest_omits_only_root_field_and_preserves_input(self):
+        value = {"content_digest": "old", "nested": [{"content_digest": "keep"}]}
+        original = copy.deepcopy(value)
+        self.assertEqual(digest(value), digest({"nested": value["nested"]}))
+        self.assertNotEqual(digest(value), digest({"nested": [{}]}))
+        self.assertEqual(original, value)
 
 
 class ValidatorTests(unittest.TestCase):
@@ -181,6 +221,59 @@ class StoreTests(unittest.TestCase):
         with Store(self.db) as reopened:
             self.assertEqual(1, reopened.connection.execute("PRAGMA secure_delete").fetchone()[0])
 
+    def test_analysis_replay_writes_only_changed_results_and_keeps_reviews(self):
+        with Store(self.db) as store:
+            session = store.import_envelope(self.envelope).session_id
+            store.add_review_decision({
+                "decision_id": "one", "reviewer_local_id": "local", "decided_at": "2030-01-01",
+                "reason": "manual", "decision_type": "classification", "prior_post_ids": [], "observation_ids": [],
+            })
+            posts, records, written = store.analyze_session(session)
+            self.assertEqual(analyze_posts(posts), records)
+            self.assertEqual(len(records), written)
+            self.assertGreater(written, 1)
+        with Store(self.db) as store:
+            before = store.connection.total_changes
+            self.assertEqual((posts, records, 0), store.analyze_session(session))
+            self.assertEqual(before, store.connection.total_changes)
+            # A stale analysis must not be accepted just because the post ID matches.
+            store.add_analysis({**records[0], "manual_action": "outdated"})
+            self.assertEqual((posts, records, 1), store.analyze_session(session))
+            persisted = store.connection.execute(
+                "SELECT record_json FROM analyses WHERE analysis_id=?", (records[0]["analysis_id"],)
+            ).fetchone()[0]
+            self.assertEqual(canonical_bytes(records[0]), persisted)
+            self.assertEqual((posts, records, 0), store.analyze_session(session))
+            self.assertEqual("manual", store.connection.execute("SELECT reason FROM review_decisions").fetchone()[0])
+
+    def test_analysis_failure_preserves_the_previous_batch_and_allows_retry(self):
+        with Store(self.db) as store:
+            session = store.import_envelope(self.envelope).session_id
+            store.connection.execute(
+                "CREATE TEMP TRIGGER fail_second BEFORE INSERT ON analyses WHEN (SELECT COUNT(*) FROM analyses)=1 "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic'); END"
+            )
+            with self.assertRaisesRegex(StoreError, "ANALYSIS_ROLLED_BACK"):
+                store.analyze_session(session)
+            self.assertFalse(store.connection.in_transaction)
+            self.assertEqual(0, store.connection.execute("SELECT COUNT(*) FROM analyses").fetchone()[0])
+            store.connection.execute("DROP TRIGGER fail_second")
+            self.assertGreater(store.analyze_session(session)[2], 1)
+
+    def test_concurrent_purge_does_not_resurrect_stale_analysis(self):
+        with Store(self.db) as store, Store(self.db) as other:
+            session = store.import_envelope(self.envelope).session_id
+
+            def purge_after_read(posts):
+                other.purge_session(session, vacuum=False)
+                return analyze_posts(posts)
+
+            with patch("xfi.store.analyze_posts", side_effect=purge_after_read):
+                with self.assertRaisesRegex(StoreError, "ANALYSIS_ROLLED_BACK"):
+                    store.analyze_session(session)
+            self.assertEqual(([], [], 0), store.analyze_session(session))
+            self.assertEqual(0, store.connection.execute("SELECT COUNT(*) FROM analyses").fetchone()[0])
+
     def test_import_failure_rolls_back_and_digest_conflict(self):
         with Store(self.db) as store:
             with self.assertRaises(StoreError): store.import_envelope(self.envelope, inject_failure=True)
@@ -262,6 +355,84 @@ class StoreTests(unittest.TestCase):
         with Store(self.db) as original:
             self.assertEqual("1", original.connection.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0])
 
+    def test_restore_escapes_native_and_uri_sensitive_backup_paths(self):
+        import hashlib
+
+        names = ("backup with spaces.sqlite", "backup#hash.sqlite",
+                 "backup%percent.sqlite", "bäckup-é.sqlite")
+        with Store(self.db) as store:
+            store.import_envelope(self.envelope)
+            for index, name in enumerate(names):
+                with self.subTest(name=name):
+                    backup = self.root / name
+                    restored = self.root / f"restored-{index}.sqlite"
+                    evidence = store.backup(backup, "2030-01-02")
+                    before = hashlib.sha256(backup.read_bytes()).hexdigest()
+                    self.assertEqual(evidence["sha256"], before)
+                    result = Store.restore(backup, restored)
+                    self.assertEqual("RESTORED_ISOLATED_COPY", result["status"])
+                    self.assertEqual(before, hashlib.sha256(backup.read_bytes()).hexdigest())
+                    with Store(restored) as isolated:
+                        self.assertGreater(isolated.connection.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 0)
+                    with self.assertRaises(StoreError) as overwrite:
+                        Store.restore(backup, restored)
+                    self.assertEqual("RESTORE_DESTINATION_EXISTS", overwrite.exception.code)
+
+    def test_restore_rejects_unusable_backups_before_creating_destination(self):
+        cases = (
+            "UPDATE meta SET value='old' WHERE key='migration_checksum'",
+            "DELETE FROM meta WHERE key='migration_checksum'",
+            "DROP TABLE meta",
+            "DROP TABLE observations",
+            "ALTER TABLE observations RENAME COLUMN observation_id TO missing_id",
+            None,
+        )
+        for index, statement in enumerate(cases):
+            with self.subTest(statement=statement):
+                backup = self.root / f"unusable-{index}.sqlite"
+                destination = self.root / "restore.sqlite"
+                if statement is None:
+                    backup.write_bytes(b"synthetic non-database input")
+                else:
+                    with Store(backup) as store:
+                        store.connection.execute(statement)
+                        store.connection.commit()
+                before = backup.read_bytes()
+                with self.assertRaises(StoreError) as failure:
+                    Store.restore(backup, destination)
+                self.assertEqual("RESTORE_VALIDATION_FAILED", failure.exception.code)
+                self.assertFalse(destination.exists())
+                self.assertEqual(before, backup.read_bytes())
+
+    def test_restore_rejects_dangling_destination_link(self):
+        backup = self.root / "valid.sqlite"
+        with Store(self.db) as store:
+            store.backup(backup, "2030-01-02")
+        destination = self.root / "link.sqlite"
+        target = self.root / "elsewhere.sqlite"
+        try:
+            destination.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("Symlink creation unavailable on this platform")
+        with self.assertRaises(StoreError) as failure:
+            Store.restore(backup, destination)
+        self.assertEqual("RESTORE_DESTINATION_EXISTS", failure.exception.code)
+        self.assertFalse(target.exists())
+        self.assertTrue(destination.is_symlink())
+
+    def test_purge_preview_lists_database_backups_without_modifying_them(self):
+        before, after = self.root / "z-before.sqlite", self.root / "a-after.sqlite"
+        with Store(self.db) as store:
+            store.backup(before, "2030-01-01")
+            session_id = store.import_envelope(self.envelope).session_id
+            store.backup(after, "2030-01-02")
+            snapshots = [path.read_bytes() for path in (before, after)]
+            preview = store.purge_preview(session_id)
+            self.assertEqual([str(after.resolve()), str(before.resolve())], preview["known_backups"])
+            self.assertIn("whole database", preview["backup_caveat"])
+            store.purge_session(session_id)
+            self.assertEqual(snapshots, [path.read_bytes() for path in (before, after)])
+
     def test_restore_rejects_symlink_when_platform_can_create_one(self):
         backup = self.root / "backup.sqlite"
         with Store(self.db) as store:
@@ -277,6 +448,65 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(StoreError) as linked: Store.restore(link, self.root / "linked-restore.sqlite")
         self.assertEqual("RESTORE_PATH_REJECTED", linked.exception.code)
 
+    def test_backup_inventory_failure_leaves_no_partial_file_or_transaction(self):
+        backup = self.root / "failed.sqlite"
+        with Store(self.db) as store:
+            store.connection.execute(
+                "CREATE TEMP TRIGGER refuse_inventory BEFORE INSERT ON backups "
+                "BEGIN SELECT RAISE(ABORT, 'synthetic'); END"
+            )
+            with self.assertRaises(StoreError) as caught:
+                store.backup(backup, "2030-01-03")
+            self.assertEqual("BACKUP_WRITE_FAILED", caught.exception.code)
+            self.assertFalse(store.connection.in_transaction)
+            self.assertFalse(backup.exists())
+
+    def test_failed_vacuum_after_commit_reports_incomplete_and_cleans_temp(self):
+        derived = self.root / "derived.tmp"
+        derived.write_text("synthetic")
+        with Store(self.db) as store:
+            store.import_envelope(self.envelope)
+            store.connection.set_authorizer(
+                lambda op, *_: sqlite3.SQLITE_DENY if op == sqlite3.SQLITE_ATTACH else sqlite3.SQLITE_OK
+            )
+            result = store.purge_session("synthetic-dom-001", temp_paths=[derived], temp_root=self.root)
+            store.connection.set_authorizer(None)
+            self.assertEqual("PURGE_INCOMPLETE", result["status"])
+            self.assertEqual("VACUUM_NOT_RUN", result["vacuum"])
+            self.assertEqual(0, result["remaining_sessions"])
+            self.assertEqual(0, result["remaining_observations"])
+            self.assertFalse(derived.exists())
+
+    def test_failed_checkpoint_is_not_a_rollback(self):
+        with Store(self.db) as store:
+            store.import_envelope(self.envelope)
+            def deny_checkpoint(op, name, *_):
+                return sqlite3.SQLITE_DENY if op == sqlite3.SQLITE_PRAGMA and name == "wal_checkpoint" else sqlite3.SQLITE_OK
+            store.connection.set_authorizer(deny_checkpoint)
+            result = store.purge_session("synthetic-dom-001", vacuum=False)
+            store.connection.set_authorizer(None)
+            self.assertEqual("PURGE_INCOMPLETE", result["status"])
+            self.assertEqual("FAILED", result["checkpoint"])
+            self.assertEqual(0, result["remaining_sessions"])
+
+    def test_reusing_retired_backup_path_refreshes_inventory_only_after_verification(self):
+        backup = self.root / "daily.sqlite"
+        archived = self.root / "archived.sqlite"
+        with Store(self.db) as store:
+            store.backup(backup, "2030-01-01")
+            backup.rename(archived)
+            before = archived.read_bytes()
+            store.import_envelope(self.envelope)
+            evidence = store.backup(backup, "2030-01-02")
+            with self.assertRaises(StoreError) as caught:
+                store.backup(backup, "2030-01-03")
+            self.assertEqual("BACKUP_EXISTS", caught.exception.code)
+            rows = store.connection.execute("SELECT backup_path, sha256, created_on FROM backups").fetchall()
+            self.assertEqual([(str(backup.resolve()), evidence["sha256"], "2030-01-02")], [tuple(row) for row in rows])
+            self.assertEqual(before, archived.read_bytes())
+            if os.name == "posix":
+                self.assertEqual(0, backup.stat().st_mode & 0o077)
+
     def test_purge_rollback_vacuum_cleanup_and_orphans(self):
         derived = self.root / "derived-frame.tmp"
         derived.write_text("synthetic")
@@ -290,6 +520,8 @@ class StoreTests(unittest.TestCase):
             self.assertEqual("PURGE_COMPLETED", result["status"])
             self.assertEqual("TRUNCATED", result["checkpoint"])
             self.assertEqual("VACUUM_COMPLETED", result["vacuum"])
+            wal = Path(str(self.db) + "-wal")
+            self.assertTrue(not wal.exists() or wal.stat().st_size == 0)
             self.assertFalse(derived.exists())
             self.assertEqual(0, store.connection.execute("SELECT COUNT(*) FROM observations").fetchone()[0])
             self.assertEqual(0, store.connection.execute("SELECT COUNT(*) FROM canonical_posts").fetchone()[0])
@@ -334,6 +566,30 @@ class AnalysisRenderTests(unittest.TestCase):
         handoff = build_model_handoff(posts, "classification")
         self.assertEqual([], handoff["trusted_control"]["tool_authority"]["allowed_tools"])
         self.assertTrue(all(value is False for value in handoff["authority_result"].values()))
+
+    def test_aggregate_author_density_counts_promoted_posts_not_roles(self):
+        posts = [
+            {"local_post_id": "organic-1", "promotion": {"status": "organic"},
+             "authors": [{"local_author_id": "same-author", "role": "original"}],
+             "relationships": [], "uncertainty": []},
+            {"local_post_id": "organic-2", "promotion": {"status": "organic"},
+             "authors": [{"local_author_id": "same-author", "role": "presenting"}],
+             "relationships": [], "uncertainty": []},
+            {"local_post_id": "promoted-1", "promotion": {"status": "promoted"},
+             "authors": [{"local_author_id": "same-author", "role": "original"},
+                         {"local_author_id": "same-author", "role": "presenting"}],
+             "relationships": [], "uncertainty": []},
+        ]
+        analyses = [{"local_post_id": post["local_post_id"],
+                     "score": {"credibility": 4},
+                     "classification": "A_HIGH_SIGNAL", "uncertainty": []}
+                    for post in posts[:2]]
+        result = aggregate_authors(posts, analyses)
+        self.assertEqual(1, len(result))
+        self.assertEqual(2, result[0]["qualifying_original_post_count"])
+        self.assertAlmostEqual(1 / 3, result[0]["promoted_density"])
+        self.assertEqual("CONSIDER_FOLLOWING_AUTHOR", result[0]["recommendation"])
+        self.assertFalse(result[0]["performed"])
 
     def test_golden_sanitizer_byte_exact(self):
         actual = pretty_bytes(sanitize(load("sanitizer-input.json")))

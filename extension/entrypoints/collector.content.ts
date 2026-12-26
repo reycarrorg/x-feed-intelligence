@@ -162,10 +162,25 @@ export class LiveCollector {
         type: 'XFI_SESSION_READ',
         clientId: this.clientId,
         documentStartedAt: this.documentStartedAt,
-      }) as { snapshot?: CollectorSessionSnapshot | null; blocked?: boolean };
+      }) as {
+        snapshot?: CollectorSessionSnapshot | null;
+        blocked?: boolean;
+        localBackupFailed?: boolean;
+        clearedRevision?: number;
+        failure?: { sessionId: string; revision: number };
+      };
       const snapshot = reply?.snapshot;
       if (snapshot && (!Array.isArray(snapshot.observations) || !Array.isArray(snapshot.events) || !snapshot.sessionId)) {
         throw new Error('INVALID_SESSION_SNAPSHOT');
+      }
+      // A failed write can be newer than the last saved snapshot, or be the very first write.
+      // Keep its identity and revision for explicit discard only, never as committed data.
+      const failure = reply?.blocked ? reply.failure : undefined;
+      if (failure && typeof failure.sessionId === 'string' && failure.sessionId &&
+          Number.isSafeInteger(failure.revision) && failure.revision > 0 &&
+          (!snapshot || snapshot.sessionId === failure.sessionId)) {
+        this.sessionId = failure.sessionId;
+        this.revision = failure.revision;
       }
       if (!snapshot) {
         if (reply?.blocked) {
@@ -173,12 +188,16 @@ export class LiveCollector {
           this.state = 'ERROR';
           this.stopCode = 'RETENTION_FAILURE';
           this.stoppedAt = Date.now();
+        } else if (reply?.clearedRevision && Number.isSafeInteger(reply.clearedRevision) && reply.clearedRevision > 0) {
+          this.clearedRevision = reply.clearedRevision;
+          this.revision = reply.clearedRevision;
         }
         return;
       }
       this.committedSnapshot = structuredClone(snapshot);
+      this.localBackupFailed = reply?.localBackupFailed === true;
       this.state = snapshot.state;
-      this.revision = snapshot.revision;
+      this.revision = Math.max(this.revision, snapshot.revision);
       this.observations = snapshot.observations as Observation[];
       this.events = snapshot.events;
       this.sessionId = snapshot.sessionId;
@@ -209,19 +228,19 @@ export class LiveCollector {
       this.completedAmbiguousCount = snapshot.completedAmbiguousCount || 0;
       this.stopAfterRollover = snapshot.stopAfterRollover || false;
 
-      if (this.state === 'ROLLING_OVER') {
-        this.state = 'ERROR';
-        this.stopCode = 'AUTO_EXPORT_INTERRUPTED';
-        this.stoppedAt = Date.now();
-        this.event('AUTO_EXPORT_INTERRUPTED');
-        void this.persist();
-      }
       if (reply?.blocked) {
         this.blockedConfirmed = true;
         this.state = 'ERROR';
         this.stopCode = 'RETENTION_FAILURE';
         this.stoppedAt = Date.now();
         return;
+      }
+      if (this.state === 'ROLLING_OVER') {
+        this.state = 'ERROR';
+        this.stopCode = 'AUTO_EXPORT_INTERRUPTED';
+        this.stoppedAt = Date.now();
+        this.event('AUTO_EXPORT_INTERRUPTED');
+        void this.persist();
       }
 
       this.identityIndexes.clear();

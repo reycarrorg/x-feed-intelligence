@@ -30,7 +30,7 @@ export interface XfiSettings {
 }
 
 export const DEFAULT_SETTINGS: XfiSettings = Object.freeze({
-  autoScrollOnStart: true,
+  autoScrollOnStart: false,
   scrollRate: SCROLL_RATE.default,
   backgroundCapture: false,
   refreshBeforeStart: false,
@@ -77,7 +77,7 @@ export async function getSettings(): Promise<XfiSettings> {
       ? legacyRate
       : DEFAULT_SETTINGS.scrollRate;
   return {
-    autoScrollOnStart: raw?.autoScrollOnStart === false ? false : DEFAULT_SETTINGS.autoScrollOnStart,
+    autoScrollOnStart: raw?.autoScrollOnStart === true,
     scrollRate,
     backgroundCapture: raw?.backgroundCapture === true,
     refreshBeforeStart: raw?.refreshBeforeStart === true,

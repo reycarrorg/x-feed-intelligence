@@ -213,9 +213,10 @@ function sessionOwner(value: unknown): SessionOwner | null {
 }
 
 const sessionQueues = new Map<number, Promise<unknown>>();
+let clearBarrier: Promise<void> = Promise.resolve();
 function inSessionOrder<T>(tabId: number, operation: () => Promise<T>): Promise<T> {
-  const previous = sessionQueues.get(tabId) || Promise.resolve();
-  const result = previous.catch(() => undefined).then(operation);
+  const previous = sessionQueues.get(tabId);
+  const result = Promise.all([previous, clearBarrier]).then(operation);
   const tail = result.then(() => undefined, () => undefined);
   sessionQueues.set(tabId, tail);
   void tail.then(() => { if (sessionQueues.get(tabId) === tail) sessionQueues.delete(tabId); });
@@ -701,11 +702,29 @@ export default defineBackground(() => {
                 });
               } catch { return { snapshot, blocked: true }; }
             }
-            if (failed && snapshot?.sessionId === failed.sessionId) return { snapshot, blocked: true };
-            if (failed && !snapshot && (!(items[key] as SessionTombstone | undefined)?.cleared || (items[key] as SessionTombstone).revision < failed.revision)) {
-              return { snapshot: null, blocked: true };
+            if (snapshot) {
+              // The session write can succeed even if the durable mirror failed,
+              // was interrupted, or has since been replaced by another tab.
+              let localBackupFailed = snapshot.observations.length > 0;
+              if (localBackupFailed) {
+                try {
+                  const recovery = (await browser.storage.local.get(RECOVERY_KEY))[RECOVERY_KEY] as StoredRecovery | undefined;
+                  const saved = recovery?.snapshot;
+                  localBackupFailed = !isSnapshot(saved) || saved.sessionId !== snapshot.sessionId ||
+                    saved.revision !== snapshot.revision || recovery?.localBackupFailed === true;
+                } catch { /* Keep the session exportable and warn if the backup could not be verified. */ }
+              }
+              return failed?.sessionId === snapshot.sessionId
+                ? { snapshot, localBackupFailed, blocked: true, failure: failed }
+                : { snapshot, localBackupFailed };
             }
-            return { snapshot };
+            const tombstone = items[key] as SessionTombstone | undefined;
+            if (tombstone?.cleared === true && Number.isSafeInteger(tombstone.revision) &&
+                tombstone.revision > 0 && (!failed || tombstone.revision >= failed.revision)) {
+              // Keep rejecting delayed writes, but let a reloaded page start above the discard revision.
+              return { snapshot: null, clearedRevision: tombstone.revision };
+            }
+            return failed ? { snapshot: null, blocked: true, failure: failed } : { snapshot: null };
           } catch { return { snapshot: null, blocked: true }; }
         });
       }
@@ -835,7 +854,11 @@ export default defineBackground(() => {
       return getOverview();
     }
     if (payload.type === 'XFI_CLEAR_LOCAL_DATA') {
-      return clearLocalData();
+      // Drain all tabs before erasing the shared recovery mirror. A later
+      // session operation must observe the cleared owner keys before writing.
+      const clearing = Promise.all([clearBarrier, ...sessionQueues.values()]).then(clearLocalData);
+      clearBarrier = clearing.then(() => undefined, () => undefined);
+      return clearing;
     }
     if (payload.type === 'XFI_EXPORT_SAVED_SESSION') {
       if (exportBusy) return Promise.resolve({ ok: false, error: 'EXPORT_BUSY', retryable: true });

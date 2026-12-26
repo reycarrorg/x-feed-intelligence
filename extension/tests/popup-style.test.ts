@@ -38,6 +38,7 @@ describe('consumer popup layout and safety contract', () => {
     expect(html).toContain('value="XFI"');
     expect(html).toContain('id="badge-setting"');
     expect(html).toContain('id="auto-scroll-setting"');
+    expect(html).not.toMatch(/<input[^>]*id="auto-scroll-setting"[^>]*checked/i);
     expect(html).toContain('id="scroll-rate-setting"');
     expect(html).toContain('id="secondary-scroll"');
     expect(html).not.toContain('Hands-free scroll');

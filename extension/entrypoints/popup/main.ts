@@ -442,10 +442,11 @@ function renderView(): void {
       el.timerBadge.hidden = false;
       el.timerBadge.textContent = `Ends ${formatCountdown(status.remainingSeconds)}`;
     }
+    const saveFailed = status.pendingPersistenceFailure || status.hardStopCode === 'RETENTION_FAILURE';
     if (status.pendingObservationCount > 0) {
       el.pendingBadge.hidden = false;
-      el.pendingBadge.textContent = `${status.pendingObservationCount} saving…`;
-    } else if (status.pendingState || status.pendingChanges) {
+      el.pendingBadge.textContent = `${status.pendingObservationCount} ${saveFailed ? 'unsaved' : 'saving…'}`;
+    } else if (!saveFailed && (status.pendingState || status.pendingChanges)) {
       el.pendingBadge.hidden = false;
       el.pendingBadge.textContent = 'Saving…';
     }
@@ -457,7 +458,7 @@ function renderView(): void {
     }
     if (status.localBackupFailed) {
       el.warningNote.hidden = false;
-      el.warningNote.textContent = 'Restart backup reached its size limit. Export JSON now to keep this capture safe.';
+      el.warningNote.textContent = 'This capture may be missing from the restart backup. Export JSON now to keep this capture safe.';
     }
 
     const diagParts = [`state=${status.state}`, `src=${slug}`];
@@ -474,7 +475,7 @@ function renderView(): void {
       showSecondary({ stop: ['CAPTURING', 'PAUSED', 'PAUSED_HIDDEN'].includes(displayState), newCapture: ['STOPPED', 'LIMIT_REACHED', 'ERROR'].includes(displayState) });
       return;
     }
-    if (status.pendingPersistenceFailure || status.hardStopCode === 'RETENTION_FAILURE') {
+    if (saveFailed) {
       const info = explainCode('RETENTION_FAILURE');
       setPill('Needs attention');
       el.statusTitle.textContent = info.title;

@@ -70,6 +70,41 @@ it('commits a visible count through the background store and restores exactly th
   expect((await refreshed.exportPacket()).ok).toBe(true);
 });
 
+it.each([
+  { failure: 'stop', reloadBeforeDiscard: false },
+  { failure: 'stop', reloadBeforeDiscard: true },
+  { failure: 'start', reloadBeforeDiscard: true },
+])('can start after discard and reload (failed $failure, reload before discard: $reloadBeforeDiscard)', async ({ failure, reloadBeforeDiscard }) => {
+  await import('../entrypoints/background');
+  const { LiveCollector } = await import('../entrypoints/collector.content');
+  const page = new LiveCollector();
+  await page.ready();
+  if (failure === 'stop') expect((await page.start()).ok).toBe(true);
+  mocks.set.mockRejectedValueOnce(new Error('quota'));
+  const result = failure === 'stop' ? await page.stop() : await page.start();
+  expect(result.ok).toBe(false);
+  await vi.waitFor(() => expect(page.status().hardStopCode).toBe('RETENTION_FAILURE'));
+  const marker = mocks.stored.get('xfi_tab_session_v1_failed_7') as { revision: number; sessionId: string };
+  setDocumentStart(1500);
+  const blocked = reloadBeforeDiscard ? new LiveCollector() : page;
+  await blocked.ready();
+  expect(blocked.status()).toMatchObject({ state: 'ERROR', hardStopCode: 'RETENTION_FAILURE', pendingChanges: false });
+  expect((await blocked.discard()).ok).toBe(true);
+  const key = 'xfi_tab_session_v1_7';
+  const cleared = mocks.stored.get(key) as { revision: number; cleared: boolean };
+  expect(cleared).toMatchObject({ cleared: true, revision: marker.revision + 1 });
+
+  setDocumentStart(2000);
+  const refreshed = new LiveCollector();
+  await refreshed.ready();
+  expect(refreshed.status()).toMatchObject({ state: 'ARMED', sessionId: null, pendingChanges: false });
+  const next = await refreshed.start();
+  expect(next).toMatchObject({ ok: true, status: { state: 'CAPTURING', pendingChanges: false } });
+  expect(next.status.sessionId).not.toBe(marker.sessionId);
+  expect(mocks.stored.get(key)).toMatchObject({ sessionId: next.status.sessionId, revision: cleared.revision + 1 });
+  await refreshed.stop();
+});
+
 it('never displays or exports a second card whose write has not reached storage before refresh', async () => {
   await import('../entrypoints/background');
   const { LiveCollector } = await import('../entrypoints/collector.content');
@@ -129,7 +164,13 @@ it('keeps the acknowledged export and blocks refreshed capture after a quota rej
   mocks.set.mockImplementationOnce(async () => { throw new Error('quota'); });
   article.dataset.postId = '2';
   internal.process(article);
-  await vi.waitFor(() => expect(page.status()).toMatchObject({ state: 'ERROR', hardStopCode: 'RETENTION_FAILURE', observationCount: 1 }));
+  await vi.waitFor(() => expect(page.status()).toMatchObject({
+    state: 'ERROR', hardStopCode: 'RETENTION_FAILURE', observationCount: 1, pendingObservationCount: 1, pendingChanges: false,
+  }));
+  const beforeReload = await page.exportPacket();
+  expect(beforeReload.ok).toBe(true);
+  const chunk = page.exportChunk(beforeReload.export!.id, 0).chunk!;
+  expect(JSON.parse(chunk).observations.map((post: { platform_post_id: string }) => post.platform_post_id)).toEqual(['1']);
   setDocumentStart(2000);
   const refreshed = new LiveCollector();
   await refreshed.ready();
