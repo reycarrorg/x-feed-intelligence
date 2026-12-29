@@ -5,7 +5,10 @@ import { LIMITS } from '../lib/contracts';
 const runtime = vi.hoisted(() => ({ sendMessage: vi.fn(async (message: { type: string }) =>
   message.type === 'XFI_SESSION_READ' ? { snapshot: null } : { ok: true }) }));
 
-vi.mock('wxt/browser', () => ({ browser: { runtime: { id: 'test-extension', sendMessage: runtime.sendMessage, onMessage: { addListener: vi.fn() } } } }));
+vi.mock('wxt/browser', () => ({ browser: {
+  runtime: { id: 'test-extension', sendMessage: runtime.sendMessage, onMessage: { addListener: vi.fn() } },
+  storage: { local: { get: vi.fn(async () => ({})) } },
+} }));
 vi.mock('../lib/parser', () => ({
   SELECTORS: { post: 'article' },
   viewportVisibilityRatio: () => 1,
@@ -32,6 +35,7 @@ describe('large manual capture export', () => {
   it('increments the live visible-card and promotion counters when a card is accepted', async () => {
     const { LiveCollector } = await import('../entrypoints/collector.content');
     const collector = new LiveCollector();
+    await collector.ready();
     const internal = collector as unknown as {
       state: string; sessionId: string; startedAt: number;
       ratios: WeakMap<Element, number>; process: (article: Element) => void;
@@ -50,7 +54,7 @@ describe('large manual capture export', () => {
     const { LiveCollector } = await import('../entrypoints/collector.content');
     const collector = new LiveCollector();
     await collector.ready();
-    await collector.start();
+    expect((await collector.start()).ok).toBe(true);
     const internal = collector as unknown as {
       sessionId: string;
       ratios: WeakMap<Element, number>; process: (article: Element) => void;
@@ -82,7 +86,7 @@ describe('large manual capture export', () => {
     const { LiveCollector } = await import('../entrypoints/collector.content');
     const collector = new LiveCollector();
     await collector.ready();
-    await collector.start();
+    expect((await collector.start()).ok).toBe(true);
     const internal = collector as unknown as { state: string; sessionId: string; startedAt: number;
       ratios: WeakMap<Element, number>; process: (article: Element) => void };
     const firstSessionId = internal.sessionId!;
@@ -111,7 +115,7 @@ describe('large manual capture export', () => {
     const { LiveCollector } = await import('../entrypoints/collector.content');
     const collector = new LiveCollector();
     await collector.ready();
-    await collector.start();
+    expect((await collector.start()).ok).toBe(true);
     const internal = collector as unknown as { sessionId: string; ratios: WeakMap<Element, number>; process: (article: Element) => void };
     const sessionId = internal.sessionId;
     const article = document.createElement('article');

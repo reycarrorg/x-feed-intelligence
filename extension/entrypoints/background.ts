@@ -1,6 +1,7 @@
 import { browser } from 'wxt/browser';
 import {
-  LIMITS, STORAGE_SCHEMA_VERSION,
+  LIMITS, STORAGE_SCHEMA_VERSION, CAPTURE_CLEAR_KEY, parseCaptureClearState,
+  type CaptureClearState,
   type BackgroundOverview, type CollectorCommand, type CollectorResponse,
   type CollectorSessionSnapshot, type RecoverySummary, type SaveExportReply,
   type ScheduleState, type StartOptions, type VerifiedExportRecord,
@@ -40,9 +41,20 @@ const sessionKey = (tabId: number) => `${SESSION_PREFIX}${tabId}`;
 const failedKey = (tabId: number) => `${SESSION_PREFIX}failed_${tabId}`;
 const ownerKey = (tabId: number) => `${SESSION_PREFIX}owner_${tabId}`;
 const pendingStartKey = (tabId: number) => `${PENDING_START_PREFIX}${tabId}`;
-const durationAlarmName = (tabId: number) => `${ALARM_DURATION_PREFIX}${tabId}`;
+const durationAlarmName = (tabId: number, epoch?: number, sessionId?: string) =>
+  `${ALARM_DURATION_PREFIX}${tabId}${epoch !== undefined && sessionId ? `:${epoch}:${sessionId}` : ''}`;
+async function clearDurationAlarms(tabId: number): Promise<void> {
+  if (!browser.alarms) return;
+  const legacy = durationAlarmName(tabId);
+  await browser.alarms.clear(legacy);
+  if (typeof browser.alarms.getAll !== 'function') return;
+  for (const alarm of await browser.alarms.getAll()) {
+    if (alarm.name.startsWith(`${legacy}:`)) await browser.alarms.clear(alarm.name);
+  }
+}
 
 type PendingStart = {
+  clearEpoch?: number;
   armedAt: number;
   expiresAt: number;
   options: StartOptions;
@@ -117,19 +129,25 @@ async function syncDailyAlarm(): Promise<void> {
   }
 }
 
-async function armRefreshStart(tabId: number, options: StartOptions): Promise<{ ok: boolean; error?: string }> {
+async function armRefreshStart(tabId: number, options: StartOptions, generation = exportGeneration): Promise<{ ok: boolean; error?: string }> {
   try {
+    await checkExportAllowed(generation);
+    const epoch = (await loadClearState()).epoch;
+    assertExportCurrent(generation);
     const now = Date.now();
     await inSessionOrder(tabId, async () => {
+      assertExportCurrent(generation);
       await browser.storage.session.remove([sessionKey(tabId), failedKey(tabId), ownerKey(tabId)]);
       await browser.storage.session.set({
         [pendingStartKey(tabId)]: {
+          clearEpoch: epoch,
           armedAt: now,
           expiresAt: now + 90_000,
           options,
         } satisfies PendingStart,
       });
     });
+    assertExportCurrent(generation);
     await browser.tabs.reload(tabId);
     return { ok: true };
   } catch (error) {
@@ -138,7 +156,11 @@ async function armRefreshStart(tabId: number, options: StartOptions): Promise<{ 
 }
 
 async function triggerScheduledCapture(label: string): Promise<void> {
+  const generation = exportGeneration;
   try {
+    await checkExportAllowed(generation);
+    const epoch = (await loadClearState()).epoch;
+    assertExportCurrent(generation);
     const allowed = await browser.permissions.contains({ origins: ['https://x.com/*'] });
     if (!allowed) {
       await writeScheduleMeta({ lastNotice: `${label} skipped: x.com access is off.` });
@@ -158,14 +180,20 @@ async function triggerScheduledCapture(label: string): Promise<void> {
     const targetTab = tabs.find((t) => t.active && t.id != null) || tabs.find((t) => t.id != null);
     if (!targetTab || targetTab.id == null) {
       if (settings.openTabOnSchedule) {
+        assertExportCurrent(generation);
         const created = await browser.tabs.create({ url: 'https://x.com/home', active: !settings.backgroundCapture });
         if (created.id != null) {
-          await browser.storage.session.set({
-            [pendingStartKey(created.id)]: {
-              armedAt: Date.now(),
-              expiresAt: Date.now() + 90_000,
-              options,
-            } satisfies PendingStart,
+          const tabId = created.id;
+          await inSessionOrder(tabId, async () => {
+            assertExportCurrent(generation);
+            await browser.storage.session.set({
+              [pendingStartKey(tabId)]: {
+                clearEpoch: epoch,
+                armedAt: Date.now(),
+                expiresAt: Date.now() + 90_000,
+                options,
+              } satisfies PendingStart,
+            });
           });
           await writeScheduleMeta({ lastNotice: `${label} opened x.com and armed capture.` });
           return;
@@ -184,15 +212,16 @@ async function triggerScheduledCapture(label: string): Promise<void> {
     } catch { /* Tab may need reload below. */ }
 
     if (settings.refreshBeforeStart) {
-      const res = await armRefreshStart(targetTab.id, options);
+      const res = await armRefreshStart(targetTab.id, options, generation);
       await writeScheduleMeta({ lastNotice: res.ok ? `${label} refreshed x.com and armed capture.` : `${label} failed to refresh x.com.` });
       return;
     }
     try {
-      const started = await collector(targetTab.id, { type: 'XFI_START', ...options });
+      assertExportCurrent(generation);
+      const started = await collector(targetTab.id, { type: 'XFI_START', ...options, clearEpoch: epoch });
       await writeScheduleMeta({ lastNotice: started?.ok ? `${label} started capturing.` : `${label} stopped: ${started?.error || 'could not start'}.` });
     } catch {
-      const res = await armRefreshStart(targetTab.id, options);
+      const res = await armRefreshStart(targetTab.id, options, generation);
       await writeScheduleMeta({ lastNotice: res.ok ? `${label} reloaded x.com to connect and start.` : `${label} could not reach x.com tab.` });
     }
   } catch {
@@ -204,6 +233,49 @@ const ownedUrls = new Map<number, string>();
 const downloadWaiters = new Map<number, (state: string) => void>();
 let offscreenCreating: Promise<void> | null = null;
 let exportBusy = false;
+let exportGeneration = 0;
+let clearPending = false;
+let clearInFlight: Promise<{ ok: boolean; error?: string }> | null = null;
+let cachedClearState: CaptureClearState | null = null;
+let readingClearState: Promise<CaptureClearState> | null = null;
+
+function loadClearState(): Promise<CaptureClearState> {
+  if (cachedClearState) return Promise.resolve(cachedClearState);
+  if (!readingClearState) {
+    readingClearState = browser.storage.local.get(CAPTURE_CLEAR_KEY)
+      .then((raw) => parseCaptureClearState(raw[CAPTURE_CLEAR_KEY]))
+      .then((state) => { cachedClearState = state; return state; })
+      .finally(() => { readingClearState = null; });
+  }
+  return readingClearState;
+}
+
+async function saveClearState(state: CaptureClearState): Promise<void> {
+  await browser.storage.local.set({ [CAPTURE_CLEAR_KEY]: state });
+  const saved = parseCaptureClearState((await browser.storage.local.get(CAPTURE_CLEAR_KEY))[CAPTURE_CLEAR_KEY]);
+  if (saved.epoch !== state.epoch || saved.phase !== state.phase ||
+      JSON.stringify(saved.pendingTabs) !== JSON.stringify(state.pendingTabs)) {
+    throw new Error('CLEAR_MARKER_NOT_VERIFIED');
+  }
+  cachedClearState = saved;
+}
+
+async function acceptedCaptureEpoch(requested: unknown): Promise<boolean> {
+  const state = await loadClearState();
+  return !clearPending && state.phase === 'ready' &&
+    (requested === undefined ? state.epoch === 0 : requested === state.epoch);
+}
+
+function assertExportCurrent(generation: number): void {
+  if (clearPending || generation !== exportGeneration) throw new Error('CAPTURE_CLEAR_PENDING');
+}
+
+async function checkExportAllowed(generation: number): Promise<void> {
+  assertExportCurrent(generation);
+  const state = await loadClearState();
+  if (state.phase !== 'ready') throw new Error('CAPTURE_CLEAR_PENDING');
+  assertExportCurrent(generation);
+}
 
 function sessionOwner(value: unknown): SessionOwner | null {
   const owner = value as Partial<SessionOwner> | null;
@@ -213,9 +285,10 @@ function sessionOwner(value: unknown): SessionOwner | null {
 }
 
 const sessionQueues = new Map<number, Promise<unknown>>();
+let clearBarrier: Promise<void> = Promise.resolve();
 function inSessionOrder<T>(tabId: number, operation: () => Promise<T>): Promise<T> {
-  const previous = sessionQueues.get(tabId) || Promise.resolve();
-  const result = previous.catch(() => undefined).then(operation);
+  const previous = sessionQueues.get(tabId);
+  const result = Promise.all([previous, clearBarrier]).then(operation);
   const tail = result.then(() => undefined, () => undefined);
   sessionQueues.set(tabId, tail);
   void tail.then(() => { if (sessionQueues.get(tabId) === tail) sessionQueues.delete(tabId); });
@@ -304,15 +377,22 @@ async function getVerifiedExportsMap(): Promise<Record<string, VerifiedExportRec
   return raw && typeof raw === 'object' ? raw as Record<string, VerifiedExportRecord> : {};
 }
 
-async function recordVerifiedExport(signatureKey: string, record: VerifiedExportRecord): Promise<void> {
-  const map = await getVerifiedExportsMap();
-  map[signatureKey] = record;
-  // Keep latest 50 signatures so metadata stays tiny.
-  const entries = Object.entries(map).sort((a, b) => (b[1].completedAt || '').localeCompare(a[1].completedAt || '')).slice(0, 50);
-  await browser.storage.local.set({
-    [LAST_EXPORT_KEY]: record,
-    [VERIFIED_EXPORTS_KEY]: Object.fromEntries(entries),
+async function recordVerifiedExport(generation: number, signatureKey: string, record: VerifiedExportRecord): Promise<void> {
+  assertExportCurrent(generation);
+  // Use a reserved queue key so Clear drains an already dispatched metadata write.
+  await inSessionOrder(-1, async () => {
+    assertExportCurrent(generation);
+    const map = await getVerifiedExportsMap();
+    assertExportCurrent(generation);
+    map[signatureKey] = record;
+    // Keep latest 50 signatures so metadata stays tiny.
+    const entries = Object.entries(map).sort((a, b) => (b[1].completedAt || '').localeCompare(a[1].completedAt || '')).slice(0, 50);
+    await browser.storage.local.set({
+      [LAST_EXPORT_KEY]: record,
+      [VERIFIED_EXPORTS_KEY]: Object.fromEntries(entries),
+    });
   });
+  assertExportCurrent(generation);
 }
 
 function exportSignature(sessionId: string, observationCount: number, state: string): string {
@@ -320,12 +400,14 @@ function exportSignature(sessionId: string, observationCount: number, state: str
 }
 
 async function saveChunksToDownload(
+  generation: number,
   chunkCount: number,
   totalBytes: number,
   readChunk: (index: number) => Promise<string>,
   continuousPart: boolean,
   sourceSlug = 'capture',
 ): Promise<{ id: number; sequence: number; filename: string; verifiedAt: string }> {
+  assertExportCurrent(generation);
   if (!Number.isSafeInteger(totalBytes) || totalBytes < 1 || totalBytes + 1 > LIMITS.maxPacketBytes || chunkCount < 1 || chunkCount > 128) {
     throw new Error('EXPORT_SIZE_MISMATCH');
   }
@@ -336,13 +418,16 @@ async function saveChunksToDownload(
   try {
     if (useOffscreen) {
       await ensureOffscreen();
+      assertExportCurrent(generation);
       const started = await offscreen({ type: 'XFI_BLOB_BEGIN', runId });
       if (!started.ok) throw new Error(started.error || 'BLOB_PREPARE_FAILED');
     }
     const parts: string[] = [];
     let receivedBytes = 0;
     for (let index = 0; index < chunkCount; index += 1) {
+      assertExportCurrent(generation);
       const chunk = await readChunk(index);
+      assertExportCurrent(generation);
       receivedBytes += new TextEncoder().encode(chunk).length;
       if (receivedBytes > totalBytes) throw new Error('EXPORT_SIZE_MISMATCH');
       if (useOffscreen) {
@@ -352,6 +437,7 @@ async function saveChunksToDownload(
         parts.push(chunk);
       }
     }
+    assertExportCurrent(generation);
     if (receivedBytes !== totalBytes) throw new Error('EXPORT_SIZE_MISMATCH');
     if (useOffscreen) {
       const sealed = await offscreen({ type: 'XFI_BLOB_SEAL', runId });
@@ -360,7 +446,7 @@ async function saveChunksToDownload(
     } else {
       url = URL.createObjectURL(new Blob([...parts, '\n'], { type: 'application/json' }));
     }
-    const started = await startOwnedExport(url, continuousPart, sourceSlug);
+    const started = await startOwnedExport(url, continuousPart, sourceSlug, () => assertExportCurrent(generation));
     ownedUrls.set(started.id, url);
     downloadStarted = true;
     try {
@@ -381,13 +467,14 @@ async function saveChunksToDownload(
     }
   } finally {
     if (!downloadStarted) {
-      if (useOffscreen) void offscreen({ type: 'XFI_BLOB_RELEASE', runId });
+      if (useOffscreen) void offscreen({ type: 'XFI_BLOB_RELEASE', runId }).catch(() => undefined);
       else if (url) URL.revokeObjectURL(url);
     }
   }
 }
 
 async function saveFromTab(
+  generation: number,
   tabId: number,
   continuousPart = false,
   expectedSessionId?: string,
@@ -395,13 +482,23 @@ async function saveFromTab(
 ): Promise<SaveExportReply> {
   let exportId: string | null = null;
   try {
+    await checkExportAllowed(generation);
+    const key = sessionKey(tabId);
+    const items = await browser.storage.session.get([key, ownerKey(tabId)]);
+    assertExportCurrent(generation);
+    const snapshot = items[key];
+    if (!sessionOwner(items[ownerKey(tabId)]) || !isSnapshot(snapshot) || !snapshot.sessionId) {
+      return { ok: false, error: 'NOTHING_TO_EXPORT', retryable: false };
+    }
     const response = await collector(tabId, { type: 'XFI_EXPORT' });
+    exportId = response.export?.id ?? null;
+    assertExportCurrent(generation);
     if (!response.ok || !response.export) {
       return { ok: false, error: response.error || 'EXPORT_FAILED', retryable: response.error !== 'NOTHING_TO_EXPORT' };
     }
     const { id, sessionId, chunkCount, totalBytes } = response.export;
     if (expectedSessionId && expectedSessionId !== sessionId) throw new Error('STALE_ROLLOVER');
-    exportId = id;
+    if (sessionId !== snapshot.sessionId) throw new Error('STALE_EXPORT_SESSION');
     const observationCount = response.status?.observationCount || 0;
     const state = response.status?.state || 'STOPPED';
     const partNumber = response.status?.partNumber || 1;
@@ -412,6 +509,7 @@ async function saveFromTab(
     // frozen session that already finished downloading cleanly.
     if (!continuousPart && !forceCopy && ['STOPPED', 'LIMIT_REACHED', 'ERROR'].includes(state)) {
       const existing = (await getVerifiedExportsMap())[sigKey];
+      assertExportCurrent(generation);
       if (existing) {
         return {
           ok: true,
@@ -426,6 +524,7 @@ async function saveFromTab(
     }
 
     const saved = await saveChunksToDownload(
+      generation,
       chunkCount,
       totalBytes,
       async (index) => {
@@ -437,12 +536,13 @@ async function saveFromTab(
       sourceSlug,
     );
 
+    assertExportCurrent(generation);
     if (continuousPart) {
       const continued = await collector(tabId, { type: 'XFI_ROLLOVER_COMPLETE', sessionId });
       if (!continued.ok) throw new Error(continued.error || 'ROLLOVER_NOT_CONFIRMED');
     }
 
-    await recordVerifiedExport(sigKey, {
+    await recordVerifiedExport(generation, sigKey, {
       sessionId,
       filename: saved.filename,
       sourceSlug,
@@ -470,9 +570,11 @@ async function saveFromTab(
   }
 }
 
-async function saveFromRecovery(forceCopy = false): Promise<SaveExportReply> {
+async function saveFromRecovery(generation: number, forceCopy = false): Promise<SaveExportReply> {
   try {
+    await checkExportAllowed(generation);
     const raw = (await browser.storage.local.get(RECOVERY_KEY))[RECOVERY_KEY] as StoredRecovery | undefined;
+    assertExportCurrent(generation);
     const snapshot = raw?.snapshot;
     if (!isSnapshot(snapshot) || snapshot.observations.length === 0 || !snapshot.sessionId) {
       return { ok: false, error: 'NO_SAVED_SESSION', retryable: false };
@@ -481,6 +583,7 @@ async function saveFromRecovery(forceCopy = false): Promise<SaveExportReply> {
     const sigKey = exportSignature(snapshot.sessionId, observationCount, snapshot.state);
     if (!forceCopy && ['STOPPED', 'LIMIT_REACHED', 'ERROR'].includes(snapshot.state)) {
       const existing = (await getVerifiedExportsMap())[sigKey];
+      assertExportCurrent(generation);
       if (existing) {
         return {
           ok: true,
@@ -502,6 +605,7 @@ async function saveFromRecovery(forceCopy = false): Promise<SaveExportReply> {
       start = end;
     }
     const saved = await saveChunksToDownload(
+      generation,
       chunks.length,
       totalBytes,
       async (index) => {
@@ -511,7 +615,7 @@ async function saveFromRecovery(forceCopy = false): Promise<SaveExportReply> {
       false,
       snapshot.sourceSlug || 'capture',
     );
-    await recordVerifiedExport(sigKey, {
+    await recordVerifiedExport(generation, sigKey, {
       sessionId: snapshot.sessionId,
       filename: saved.filename,
       sourceSlug: snapshot.sourceSlug || 'capture',
@@ -535,7 +639,8 @@ async function saveFromRecovery(forceCopy = false): Promise<SaveExportReply> {
 }
 
 async function getOverview(): Promise<BackgroundOverview> {
-  const localData = await browser.storage.local.get([RECOVERY_KEY, LAST_EXPORT_KEY, VERIFIED_EXPORTS_KEY, STORAGE_META_KEY]);
+  const generation = exportGeneration;
+  const localData = await browser.storage.local.get([RECOVERY_KEY, LAST_EXPORT_KEY, VERIFIED_EXPORTS_KEY, STORAGE_META_KEY, CAPTURE_CLEAR_KEY]);
   const lastExport = (localData[LAST_EXPORT_KEY] as VerifiedExportRecord | undefined) || null;
   const exportCount = await getExportCount().catch(() => 0);
   const schedule = await buildScheduleState();
@@ -567,10 +672,14 @@ async function getOverview(): Promise<BackgroundOverview> {
     };
   }
   const meta = localData[STORAGE_META_KEY] as StorageMeta | undefined;
+  let marker: CaptureClearState | null = null;
+  try { marker = parseCaptureClearState(localData[CAPTURE_CLEAR_KEY]); } catch { /* Fail closed. */ }
+  const hideCapture = clearPending || generation !== exportGeneration || marker?.phase !== 'ready';
   return {
-    lastExport,
+    clearEpoch: hideCapture ? null : marker!.epoch,
+    lastExport: hideCapture ? null : lastExport,
     exportCount,
-    recovery,
+    recovery: hideCapture ? null : recovery,
     schedule,
     storageMeta: {
       version: meta?.version || STORAGE_SCHEMA_VERSION,
@@ -581,16 +690,77 @@ async function getOverview(): Promise<BackgroundOverview> {
   };
 }
 
-async function clearLocalData(): Promise<{ ok: boolean; error?: string }> {
+async function invalidateTab(tabId: number, epoch: number): Promise<boolean> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
-    await browser.storage.local.remove([RECOVERY_KEY, LAST_EXPORT_KEY, VERIFIED_EXPORTS_KEY]);
-    const sessionAll = await browser.storage.session.get(null as unknown as string[]);
-    const sessionKeys = Object.keys(sessionAll || {}).filter((key) => key.startsWith(SESSION_PREFIX));
-    if (sessionKeys.length > 0) await browser.storage.session.remove(sessionKeys);
-    return { ok: true };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : 'CLEAR_FAILED' };
-  }
+    const reply = await Promise.race([
+      browser.tabs.sendMessage(tabId, { type: 'XFI_INVALIDATE_CAPTURE', clearEpoch: epoch }, { frameId: 0 }),
+      new Promise<null>((resolve) => { timeout = setTimeout(() => resolve(null), 1500); }),
+    ]) as { ok?: boolean; clearEpoch?: number } | null;
+    return reply?.ok === true && reply.clearEpoch === epoch;
+  } catch { return false; }
+  finally { if (timeout !== undefined) clearTimeout(timeout); }
+}
+
+function possibleCaptureTabIds(keys: string[]): number[] {
+  return keys.flatMap((key) => {
+    const match = /^(?:xfi_tab_session_v1_(?:failed_|owner_)?|xfi_pending_start_)(\d+)$/.exec(key);
+    const tab = match ? Number(match[1]) : -1;
+    return Number.isSafeInteger(tab) && tab >= 0 ? [tab] : [];
+  });
+}
+
+function clearLocalData(): Promise<{ ok: boolean; error?: string }> {
+  if (clearInFlight) return clearInFlight;
+  exportGeneration += 1;
+  clearPending = true;
+  const drain = Promise.all([clearBarrier, ...sessionQueues.values()]);
+  const localKeys = [RECOVERY_KEY, LAST_EXPORT_KEY, VERIFIED_EXPORTS_KEY];
+  const isCaptureKey = (key: string) => key.startsWith(SESSION_PREFIX) || key.startsWith(PENDING_START_PREFIX);
+  const clearing = (async () => {
+    try {
+      const previous = await loadClearState();
+      const epoch = previous.phase === 'clearing' && previous.epoch > 0 ? previous.epoch : previous.epoch + 1;
+      if (!Number.isSafeInteger(epoch)) throw new Error('INVALID_CAPTURE_CLEAR_EPOCH');
+      await saveClearState({ epoch, phase: 'clearing', pendingTabs: previous.pendingTabs });
+      await drain;
+      const sessionAll = await browser.storage.session.get(null as unknown as string[]);
+      const sessionKeys = Object.keys(sessionAll || {}).filter(isCaptureKey);
+      // Persist possible holders before purging: Retry can resume after background recreation.
+      const visible = await browser.tabs.query({ url: 'https://x.com/*' });
+      const possible = Array.from(new Set([
+        ...previous.pendingTabs, ...possibleCaptureTabIds(sessionKeys),
+        ...visible.flatMap((tab) => tab.id == null ? [] : [tab.id]),
+      ])).sort((a, b) => a - b);
+      await saveClearState({ epoch, phase: 'clearing', pendingTabs: possible });
+      const replies = await Promise.all(possible.map((tab) => invalidateTab(tab, epoch)));
+      let unresolved = possible.filter((_tab, i) => !replies[i]);
+      if (unresolved.length) {
+        try {
+          const alive = new Set((await browser.tabs.query({})).map((tab) => tab.id));
+          unresolved = unresolved.filter((tab) => alive.has(tab));
+        } catch { /* Without affirmative evidence of closure keep the tab unresolved. */ }
+      }
+      await browser.storage.local.remove(localKeys);
+      for (const id of possible) await clearDurationAlarms(id);
+      if (sessionKeys.length > 0) await browser.storage.session.remove(sessionKeys);
+      const localLeft = await browser.storage.local.get(localKeys);
+      const sessionLeft = await browser.storage.session.get(null as unknown as string[]);
+      if (localKeys.some((key) => localLeft[key] !== undefined) || Object.keys(sessionLeft || {}).some(isCaptureKey)) {
+        throw new Error('CLEAR_NOT_VERIFIED');
+      }
+      await saveClearState({ epoch, phase: unresolved.length ? 'clearing' : 'ready', pendingTabs: unresolved });
+      if (unresolved.length) return { ok: false, error: 'COLLECTOR_CLEAR_ACK_PENDING' };
+      clearPending = false;
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'CLEAR_FAILED' };
+    }
+  })();
+  clearInFlight = clearing;
+  clearBarrier = clearing.then(() => undefined);
+  void clearing.then(() => { if (clearInFlight === clearing) clearInFlight = null; });
+  return clearing;
 }
 
 export default defineBackground(() => {
@@ -618,9 +788,20 @@ export default defineBackground(() => {
     } else if (alarm.name === ALARM_DAILY) {
       void triggerScheduledCapture('Scheduled start');
     } else if (alarm.name.startsWith(ALARM_DURATION_PREFIX)) {
-      const tabId = Number(alarm.name.slice(ALARM_DURATION_PREFIX.length));
-      if (Number.isSafeInteger(tabId) && tabId >= 0) {
-        void collector(tabId, { type: 'XFI_DURATION_EXPIRED' }).catch(() => undefined);
+      const [tab, epochText, ...sessionParts] = alarm.name.slice(ALARM_DURATION_PREFIX.length).split(':');
+      const tabId = Number(tab);
+      const epoch = epochText === undefined ? 0 : Number(epochText);
+      const sessionId = sessionParts.join(':');
+      if (Number.isSafeInteger(tabId) && tabId >= 0 && Number.isSafeInteger(epoch) && epoch >= 0) {
+        const generation = exportGeneration;
+        void (async () => {
+          if (!(await acceptedCaptureEpoch(epoch))) return;
+          const snapshot = (await browser.storage.session.get(sessionKey(tabId)))[sessionKey(tabId)];
+          assertExportCurrent(generation);
+          if (isSnapshot(snapshot) && (!sessionId || snapshot.sessionId === sessionId) && snapshot.sessionId) {
+            await collector(tabId, { type: 'XFI_DURATION_EXPIRED', clearEpoch: epoch, sessionId: snapshot.sessionId });
+          }
+        })().catch(() => undefined);
       }
     }
   });
@@ -631,13 +812,15 @@ export default defineBackground(() => {
       const tabId = sender.tab.id;
       const key = sessionKey(tabId);
       const clientId = (message as { clientId?: string }).clientId;
+      const clearEpoch = (message as { clearEpoch?: number }).clearEpoch;
 
       if (type === 'XFI_CONSUME_PENDING_START') {
         const documentStartedAt = (message as { documentStartedAt?: number }).documentStartedAt;
         return inSessionOrder(tabId, async () => {
+          if (!(await acceptedCaptureEpoch(clearEpoch))) return { start: false };
           const pKey = pendingStartKey(tabId);
           const pending = (await browser.storage.session.get(pKey))[pKey] as PendingStart | undefined;
-          if (!pending) return { start: false };
+          if (!pending || (pending.clearEpoch ?? 0) !== (clearEpoch ?? 0)) return { start: false };
           await browser.storage.session.remove(pKey);
           if (Date.now() > pending.expiresAt) return { start: false };
           if (typeof documentStartedAt === 'number' && documentStartedAt + 5000 < pending.armedAt) {
@@ -653,8 +836,10 @@ export default defineBackground(() => {
           return Promise.resolve({ ok: false, error: 'INVALID_AUTO_EXPORT' });
         }
         if (exportBusy) return Promise.resolve({ ok: false, error: 'EXPORT_BUSY' });
+        const generation = exportGeneration;
         exportBusy = true;
         return inSessionOrder(tabId, async () => {
+          if (!(await acceptedCaptureEpoch(clearEpoch))) return null;
           const items = await browser.storage.session.get([key, ownerKey(tabId)]);
           const snapshot = isSnapshot(items[key]) ? items[key] as CollectorSessionSnapshot : null;
           if (sessionOwner(items[ownerKey(tabId)])?.clientId !== clientId || snapshot?.sessionId !== expectedSessionId) {
@@ -664,8 +849,8 @@ export default defineBackground(() => {
           if (snapshot.state === 'LIMIT_REACHED' && snapshot.stopCode === 'DURATION_LIMIT') return 'duration' as const;
           return null;
         }).then((kind) => {
-          if (kind === 'rollover') return saveFromTab(tabId, true, expectedSessionId);
-          if (kind === 'duration') return saveFromTab(tabId, false, expectedSessionId);
+          if (kind === 'rollover') return saveFromTab(generation, tabId, true, expectedSessionId);
+          if (kind === 'duration') return saveFromTab(generation, tabId, false, expectedSessionId);
           return { ok: false, error: 'STALE_ROLLOVER' };
         }).finally(() => { exportBusy = false; });
       }
@@ -676,6 +861,7 @@ export default defineBackground(() => {
 
       if (type === 'XFI_SESSION_READ') {
         const acceptedClientId = clientId as string;
+        const claimEmpty = (message as { claimEmpty?: boolean }).claimEmpty === true;
         const documentStartedAt = (message as { documentStartedAt?: number }).documentStartedAt;
         if (!Number.isFinite(documentStartedAt) || (documentStartedAt || 0) <= 0) {
           return Promise.resolve({ snapshot: null, blocked: true, error: 'INVALID_DOCUMENT_START' });
@@ -683,10 +869,14 @@ export default defineBackground(() => {
         const startedAt = documentStartedAt as number;
         return inSessionOrder(tabId, async () => {
           try {
+            if (!(await acceptedCaptureEpoch(clearEpoch))) return { snapshot: null, blocked: true, error: 'CAPTURE_EPOCH_CHANGED' };
             const items = await browser.storage.session.get([key, failedKey(tabId), ownerKey(tabId)]);
             const snapshot = isSnapshot(items[key]) ? items[key] as CollectorSessionSnapshot : null;
             const failed = items[failedKey(tabId)] as SessionFailure | undefined;
             const existingOwner = sessionOwner(items[ownerKey(tabId)]);
+            if (claimEmpty && (items[key] || failed || (existingOwner && existingOwner.clientId !== acceptedClientId))) {
+              return { snapshot: null, blocked: true, error: 'CAPTURE_CLAIM_NOT_EMPTY' };
+            }
             if (items[ownerKey(tabId)] && !existingOwner) return { snapshot, blocked: true, error: 'INVALID_SESSION_OWNER' };
             if (existingOwner && existingOwner.clientId === acceptedClientId && existingOwner.documentStartedAt !== startedAt) {
               return { snapshot, blocked: true, error: 'INVALID_SESSION_OWNER' };
@@ -701,11 +891,29 @@ export default defineBackground(() => {
                 });
               } catch { return { snapshot, blocked: true }; }
             }
-            if (failed && snapshot?.sessionId === failed.sessionId) return { snapshot, blocked: true };
-            if (failed && !snapshot && (!(items[key] as SessionTombstone | undefined)?.cleared || (items[key] as SessionTombstone).revision < failed.revision)) {
-              return { snapshot: null, blocked: true };
+            if (snapshot) {
+              // The session write can succeed even if the durable mirror failed,
+              // was interrupted, or has since been replaced by another tab.
+              let localBackupFailed = snapshot.observations.length > 0;
+              if (localBackupFailed) {
+                try {
+                  const recovery = (await browser.storage.local.get(RECOVERY_KEY))[RECOVERY_KEY] as StoredRecovery | undefined;
+                  const saved = recovery?.snapshot;
+                  localBackupFailed = !isSnapshot(saved) || saved.sessionId !== snapshot.sessionId ||
+                    saved.revision !== snapshot.revision || recovery?.localBackupFailed === true;
+                } catch { /* Keep the session exportable and warn if the backup could not be verified. */ }
+              }
+              return failed?.sessionId === snapshot.sessionId
+                ? { snapshot, localBackupFailed, blocked: true, failure: failed }
+                : { snapshot, localBackupFailed };
             }
-            return { snapshot };
+            const tombstone = items[key] as SessionTombstone | undefined;
+            if (tombstone?.cleared === true && Number.isSafeInteger(tombstone.revision) &&
+                tombstone.revision > 0 && (!failed || tombstone.revision >= failed.revision)) {
+              // Keep rejecting delayed writes, but let a reloaded page start above the discard revision.
+              return { snapshot: null, clearedRevision: tombstone.revision };
+            }
+            return failed ? { snapshot: null, blocked: true, failure: failed } : { snapshot: null };
           } catch { return { snapshot: null, blocked: true }; }
         });
       }
@@ -725,6 +933,7 @@ export default defineBackground(() => {
         } catch { return Promise.resolve({ ok: false, error: 'INVALID_SESSION_WRITE' }); }
         return inSessionOrder(tabId, async () => {
           try {
+            if (!(await acceptedCaptureEpoch(clearEpoch))) return { ok: false, error: 'CAPTURE_EPOCH_CHANGED' };
             const items = await browser.storage.session.get([key, failedKey(tabId), ownerKey(tabId)]);
             if (sessionOwner(items[ownerKey(tabId)])?.clientId !== clientId) {
               return { ok: false, error: 'SESSION_OWNER_CHANGED' };
@@ -739,7 +948,7 @@ export default defineBackground(() => {
             // Keep a backup alarm in sync for custom duration timers in case
             // browser throttling slows the tab's in-page setTimeout.
             if (browser.alarms) {
-              const alarmName = durationAlarmName(tabId);
+              const alarmName = durationAlarmName(tabId, clearEpoch ?? 0, copy.sessionId ?? undefined);
               if (
                 copy.state === 'CAPTURING' &&
                 copy.startedAt &&
@@ -748,10 +957,10 @@ export default defineBackground(() => {
               ) {
                 const when = copy.startedAt + copy.durationLimitSeconds * 1000;
                 if (when > Date.now() + 500) {
-                  void browser.alarms.create(alarmName, { when });
+                  try { await browser.alarms.create(alarmName, { when }); } catch { /* In-page timer remains active. */ }
                 }
               } else if (copy.state !== 'CAPTURING' && copy.state !== 'PAUSED_HIDDEN') {
-                void browser.alarms.clear(alarmName);
+                try { await browser.alarms.clear(alarmName); } catch { /* Session is already committed. */ }
               }
             }
             // Mirror saved captures to storage.local so browser restarts and
@@ -781,6 +990,7 @@ export default defineBackground(() => {
         const acceptedRevision = revision as number;
         return inSessionOrder(tabId, async () => {
           try {
+            if (!(await acceptedCaptureEpoch(clearEpoch))) return { ok: false, error: 'CAPTURE_EPOCH_CHANGED' };
             const items = await browser.storage.session.get([key, failedKey(tabId), ownerKey(tabId)]);
             if (sessionOwner(items[ownerKey(tabId)])?.clientId !== clientId) {
               return { ok: false, error: 'SESSION_OWNER_CHANGED' };
@@ -803,6 +1013,7 @@ export default defineBackground(() => {
         const acceptedRevision = revision as number;
         return inSessionOrder(tabId, async () => {
           try {
+            if (!(await acceptedCaptureEpoch(clearEpoch))) return { ok: false, error: 'CAPTURE_EPOCH_CHANGED' };
             const items = await browser.storage.session.get([key, ownerKey(tabId)]);
             if (sessionOwner(items[ownerKey(tabId)])?.clientId !== clientId) {
               return { ok: false, error: 'SESSION_OWNER_CHANGED' };
@@ -829,7 +1040,7 @@ export default defineBackground(() => {
     if (sender.id !== browser.runtime.id || sender.tab || sender.url !== browser.runtime.getURL('/popup.html')) {
       return undefined;
     }
-    const payload = message as { type?: string; tabId?: number; forceCopy?: boolean };
+    const payload = message as { type?: string; tabId?: number; forceCopy?: boolean; clearEpoch?: number };
 
     if (payload.type === 'XFI_GET_OVERVIEW') {
       return getOverview();
@@ -839,8 +1050,13 @@ export default defineBackground(() => {
     }
     if (payload.type === 'XFI_EXPORT_SAVED_SESSION') {
       if (exportBusy) return Promise.resolve({ ok: false, error: 'EXPORT_BUSY', retryable: true });
+      const generation = exportGeneration;
       exportBusy = true;
-      return saveFromRecovery(payload.forceCopy === true).finally(() => { exportBusy = false; });
+      return (async () => {
+        await checkExportAllowed(generation);
+        if (!(await acceptedCaptureEpoch(payload.clearEpoch))) return { ok: false, error: 'CAPTURE_EPOCH_CHANGED' };
+        return saveFromRecovery(generation, payload.forceCopy === true);
+      })().catch(() => ({ ok: false, error: 'CAPTURE_CLEAR_PENDING' })).finally(() => { exportBusy = false; });
     }
     if (payload.type === 'XFI_ARM_REFRESH_START') {
       const tabId = payload.tabId;
@@ -848,7 +1064,10 @@ export default defineBackground(() => {
         return Promise.resolve({ ok: false, error: 'INVALID_TAB' });
       }
       const options = (message as { options?: StartOptions }).options || {};
-      return armRefreshStart(tabId as number, options);
+      const generation = exportGeneration;
+      return acceptedCaptureEpoch(options.clearEpoch).then((accepted) => accepted
+        ? armRefreshStart(tabId as number, options, generation)
+        : { ok: false, error: 'CAPTURE_EPOCH_CHANGED' }).catch(() => ({ ok: false, error: 'CAPTURE_CLEAR_PENDING' }));
     }
     if (payload.type === 'XFI_SCHEDULE_SET') {
       const req = message as {
@@ -900,8 +1119,13 @@ export default defineBackground(() => {
         return Promise.resolve({ ok: false, error: 'INVALID_TAB', retryable: false });
       }
       if (exportBusy) return Promise.resolve({ ok: false, error: 'EXPORT_BUSY', retryable: true });
+      const generation = exportGeneration;
       exportBusy = true;
-      return saveFromTab(tabId as number, false, undefined, payload.forceCopy === true).finally(() => { exportBusy = false; });
+      return (async () => {
+        await checkExportAllowed(generation);
+        if (!(await acceptedCaptureEpoch(payload.clearEpoch))) return { ok: false, error: 'CAPTURE_EPOCH_CHANGED' };
+        return saveFromTab(generation, tabId as number, false, undefined, payload.forceCopy === true);
+      })().catch(() => ({ ok: false, error: 'CAPTURE_CLEAR_PENDING' })).finally(() => { exportBusy = false; });
     }
     return undefined;
   });
@@ -917,7 +1141,7 @@ export default defineBackground(() => {
   });
 
   browser.tabs.onRemoved?.addListener((tabId) => {
-    void browser.alarms?.clear(durationAlarmName(tabId));
+    void clearDurationAlarms(tabId).catch(() => undefined);
     void inSessionOrder(tabId, () => browser.storage.session.remove([sessionKey(tabId), failedKey(tabId), ownerKey(tabId), pendingStartKey(tabId)]));
   });
 

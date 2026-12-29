@@ -81,6 +81,11 @@ beforeEach(() => {
   Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
 });
 
+function seedExportableTab(sessionId: string, state: 'STOPPED' | 'ROLLING_OVER' = 'STOPPED'): void {
+  mocks.sessionData.set('xfi_tab_session_v1_7', { revision: 2, sessionId, state, observations: [{}], events: [] });
+  mocks.sessionData.set('xfi_tab_session_v1_owner_7', { clientId: 'client', documentStartedAt: 123 });
+}
+
 describe('background-owned verified export and recovery', () => {
   it('waits for browser download completion before replying ok and releasing its blob URL', async () => {
     const json = '{"observations":[]}';
@@ -95,6 +100,7 @@ describe('background-owned verified export and recovery', () => {
       if (command.type === 'XFI_EXPORT_CHUNK') return { ok: true, chunk: json };
       return { ok: true };
     });
+    seedExportableTab('session-1');
     let downloadState = 'in_progress';
     mocks.search.mockImplementation(async () => [{
       id: 101,
@@ -137,6 +143,7 @@ describe('background-owned verified export and recovery', () => {
       if (command.type === 'XFI_EXPORT_CHUNK') return { ok: true, chunk: json };
       return { ok: true };
     });
+    seedExportableTab('session-retry');
     mocks.search.mockResolvedValueOnce([{ id: 101, url: 'blob:moz-extension://test/export', filename: '', state: 'interrupted' }]);
     await import('../entrypoints/background');
 
@@ -176,8 +183,7 @@ describe('background-owned verified export and recovery', () => {
       if (command.type === 'XFI_EXPORT_CHUNK') return { ok: true, chunk: json };
       return { ok: true };
     });
-    mocks.sessionData.set('xfi_tab_session_v1_7', { revision: 2, sessionId: 'session', state: 'ROLLING_OVER', observations: [{}], events: [] });
-    mocks.sessionData.set('xfi_tab_session_v1_owner_7', { clientId: 'client', documentStartedAt: 123 });
+    seedExportableTab('session', 'ROLLING_OVER');
     mocks.search.mockResolvedValue([{ id: 101, url: 'blob:moz-extension://test/export', filename: '/Downloads/XFI/xfi-capture-2026-12-19_02-00-0001.json', state: 'complete' }]);
     await import('../entrypoints/background');
     const reply = await mocks.messageListener!({ type: 'XFI_AUTO_SAVE_EXPORT', clientId: 'client', sessionId: 'session' }, { id: 'test-extension', tab: { id: 7 }, url: 'https://x.com/home' }) as { ok: boolean; sessionId: string; filename: string; sequence: number };

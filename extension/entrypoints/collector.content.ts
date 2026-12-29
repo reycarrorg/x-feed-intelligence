@@ -1,6 +1,7 @@
 import { browser } from 'wxt/browser';
 import {
-  COLLECTOR_VERSION, EXACT_ORIGIN, LIMITS, PARSER_VERSION,
+  COLLECTOR_VERSION, EXACT_ORIGIN, LIMITS, PARSER_VERSION, CAPTURE_CLEAR_KEY, parseCaptureClearState,
+  type CaptureClearState,
   type CollectorCommand, type CollectorResponse, type CollectorSessionSnapshot,
   type CollectorStatus, type LifecycleState,
 } from '../lib/contracts';
@@ -138,34 +139,170 @@ export class LiveCollector {
   private blockedConfirmed = false;
   private localBackupFailed = false;
   private clearedRevision = 0;
+  private captureEpoch = 0;
+  private clearPhase: CaptureClearState['phase'] = 'ready';
+  private clearStateKnown = false;
+  private clearUnverified = false;
+  private needsEmptyClaim = false;
+  private claimToken: object | null = null;
   private readonly clientId = crypto.randomUUID();
   private readonly documentStartedAt = performance.timeOrigin;
   private readonly restored: Promise<void>;
+  private initialRestoreRevoked = false;
+  private releaseReadyAfterClear: (() => void) | null = null;
   private readonly onScrollPassive = (): void => {
     if (this.state !== 'CAPTURING' || this.scrollRaf !== null) return;
+    const epoch = this.captureEpoch;
     this.scrollRaf = window.requestAnimationFrame(() => {
+      if (epoch !== this.captureEpoch) return;
       this.scrollRaf = null;
       this.scanVisibleCards();
     });
   };
 
   constructor() {
-    document.addEventListener('visibilitychange', () => this.visibilityChanged());
-    this.restored = this.restore();
+    const cleared = new Promise<void>((resolve) => { this.releaseReadyAfterClear = resolve; });
+    browser.storage?.onChanged?.addListener((changes, area) => {
+      if (area !== 'local' || !(CAPTURE_CLEAR_KEY in changes)) return;
+      try { this.observeClearState(parseCaptureClearState(changes[CAPTURE_CLEAR_KEY]?.newValue)); }
+      catch { this.clearUnverified = true; this.detach(); }
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') this.visibilityChanged();
+      else {
+        const epoch = this.captureEpoch;
+        void this.syncCaptureClearState().then((ready) => {
+          if (ready && epoch === this.captureEpoch) this.visibilityChanged();
+        });
+      }
+    });
+    window.addEventListener('pageshow', () => { void this.syncCaptureClearState(); });
+    this.restored = Promise.race([this.restore(), cleared]).finally(() => {
+      this.releaseReadyAfterClear = null;
+    });
   }
 
   ready(): Promise<void> { return this.restored; }
+  currentClearEpoch(): number { return this.captureEpoch; }
+
+  // Clear acknowledgment must not await ready(), persistence or any background call.
+  invalidateCapture(epoch: number): { ok: boolean; clearEpoch: number } {
+    if (!Number.isSafeInteger(epoch) || epoch < 1 || epoch < this.captureEpoch)
+      return { ok: false, clearEpoch: this.captureEpoch };
+    this.observeClearState({ epoch, phase: 'clearing', pendingTabs: [] });
+    return { ok: true, clearEpoch: epoch };
+  }
+
+  private observeClearState(marker: CaptureClearState): void {
+    if (marker.epoch < this.captureEpoch) return;
+    if (marker.epoch > this.captureEpoch || (!this.clearStateKnown && marker.phase === 'clearing')) {
+      this.captureEpoch = marker.epoch;
+      this.clearPhase = 'clearing';
+      this.needsEmptyClaim = true;
+      this.claimToken = null;
+      this.detach();
+      this.resetSession();
+      this.completedCount = 0;
+      this.completedRepeatSightingCount = 0;
+      this.partNumber = 1;
+      this.completedPromotionCounts = { organic: 0, promoted: 0, ambiguous: 0 };
+      this.completedAmbiguousCount = 0;
+      this.stopAfterRollover = false;
+      this.resumeScrollAfterRollover = false;
+      this.recentPartIdentities.clear();
+      this.committedSnapshot = null;
+      this.exportSnapshot = null;
+      this.queuedSnapshot = null;
+      for (const waiter of this.writeWaiters) waiter.resolve(false);
+      this.writeWaiters = [];
+      this.sendingSnapshot = false;
+      this.revision = 0;
+      this.clearedRevision = 0;
+      this.blockedConfirmed = false;
+      this.localBackupFailed = false;
+      this.backgroundCapture = false;
+      this.continuousMode = false;
+      this.autoExportOnDuration = false;
+      this.nodeCounter = 0;
+      this.sourceSlug = 'fyp';
+      this.state = 'ARMED';
+      // Acknowledged Clear revokes the old restore without waiting for its response.
+      this.initialRestoreRevoked = true;
+      this.releaseReadyAfterClear?.();
+    }
+    // A duplicate/delayed invalidation cannot regress an already-ready epoch.
+    if (marker.phase === 'ready') this.clearPhase = 'ready';
+    this.clearStateKnown = true;
+    this.clearUnverified = false;
+  }
+
+  private captureBlocked(): boolean {
+    return this.clearPhase !== 'ready' || this.clearUnverified;
+  }
+
+  async syncCaptureClearState(initial = false): Promise<boolean> {
+    try {
+      const data = await browser.storage.local.get(CAPTURE_CLEAR_KEY);
+      if (initial && this.initialRestoreRevoked) return false;
+      const marker = parseCaptureClearState(data[CAPTURE_CLEAR_KEY]);
+      if (initial && !this.clearStateKnown && marker.phase === 'ready') {
+        // A newly loaded document can restore a snapshot already saved in this epoch.
+        this.captureEpoch = marker.epoch;
+        this.clearStateKnown = true;
+        this.clearPhase = 'ready';
+        this.clearUnverified = false;
+      } else this.observeClearState(marker);
+      return marker.epoch === this.captureEpoch && !this.captureBlocked();
+    } catch {
+      if (initial && this.initialRestoreRevoked) return false;
+      this.clearUnverified = true;
+      this.detach();
+      return false;
+    }
+  }
+
+  private setDurationTimer(delay: number): void {
+    const epoch = this.captureEpoch;
+    this.durationTimer = window.setTimeout(() => {
+      if (epoch === this.captureEpoch && !this.captureBlocked()) this.limitStop('DURATION_LIMIT');
+    }, delay);
+  }
 
   private async restore(): Promise<void> {
+    let epoch = this.captureEpoch;
     try {
+      if (!(await this.syncCaptureClearState(true)) || this.initialRestoreRevoked || this.needsEmptyClaim) return;
+      epoch = this.captureEpoch;
       const reply = await browser.runtime.sendMessage({
         type: 'XFI_SESSION_READ',
         clientId: this.clientId,
         documentStartedAt: this.documentStartedAt,
-      }) as { snapshot?: CollectorSessionSnapshot | null; blocked?: boolean };
+        clearEpoch: epoch,
+      }) as {
+        snapshot?: CollectorSessionSnapshot | null;
+        blocked?: boolean;
+        error?: string;
+        localBackupFailed?: boolean;
+        clearedRevision?: number;
+        failure?: { sessionId: string; revision: number };
+      };
+      if (this.initialRestoreRevoked || epoch !== this.captureEpoch || this.captureBlocked() || this.needsEmptyClaim) return;
+      if (reply?.error === 'CAPTURE_EPOCH_CHANGED') {
+        this.needsEmptyClaim = true;
+        return;
+      }
       const snapshot = reply?.snapshot;
       if (snapshot && (!Array.isArray(snapshot.observations) || !Array.isArray(snapshot.events) || !snapshot.sessionId)) {
         throw new Error('INVALID_SESSION_SNAPSHOT');
+      }
+      // A failed write can be newer than the last saved snapshot, or be the very first write.
+      // Keep its identity and revision for explicit discard only, never as committed data.
+      const failure = reply?.blocked ? reply.failure : undefined;
+      if (failure && typeof failure.sessionId === 'string' && failure.sessionId &&
+          Number.isSafeInteger(failure.revision) && failure.revision > 0 &&
+          (!snapshot || snapshot.sessionId === failure.sessionId)) {
+        this.sessionId = failure.sessionId;
+        this.revision = failure.revision;
       }
       if (!snapshot) {
         if (reply?.blocked) {
@@ -173,12 +310,16 @@ export class LiveCollector {
           this.state = 'ERROR';
           this.stopCode = 'RETENTION_FAILURE';
           this.stoppedAt = Date.now();
+        } else if (reply?.clearedRevision && Number.isSafeInteger(reply.clearedRevision) && reply.clearedRevision > 0) {
+          this.clearedRevision = reply.clearedRevision;
+          this.revision = reply.clearedRevision;
         }
         return;
       }
       this.committedSnapshot = structuredClone(snapshot);
+      this.localBackupFailed = reply?.localBackupFailed === true;
       this.state = snapshot.state;
-      this.revision = snapshot.revision;
+      this.revision = Math.max(this.revision, snapshot.revision);
       this.observations = snapshot.observations as Observation[];
       this.events = snapshot.events;
       this.sessionId = snapshot.sessionId;
@@ -209,19 +350,19 @@ export class LiveCollector {
       this.completedAmbiguousCount = snapshot.completedAmbiguousCount || 0;
       this.stopAfterRollover = snapshot.stopAfterRollover || false;
 
-      if (this.state === 'ROLLING_OVER') {
-        this.state = 'ERROR';
-        this.stopCode = 'AUTO_EXPORT_INTERRUPTED';
-        this.stoppedAt = Date.now();
-        this.event('AUTO_EXPORT_INTERRUPTED');
-        void this.persist();
-      }
       if (reply?.blocked) {
         this.blockedConfirmed = true;
         this.state = 'ERROR';
         this.stopCode = 'RETENTION_FAILURE';
         this.stoppedAt = Date.now();
         return;
+      }
+      if (this.state === 'ROLLING_OVER') {
+        this.state = 'ERROR';
+        this.stopCode = 'AUTO_EXPORT_INTERRUPTED';
+        this.stoppedAt = Date.now();
+        this.event('AUTO_EXPORT_INTERRUPTED');
+        void this.persist();
       }
 
       this.identityIndexes.clear();
@@ -243,10 +384,11 @@ export class LiveCollector {
         this.event('RECONNECTED_AFTER_PAGE_RELOAD');
         this.attach();
         const remaining = Math.max(0, this.durationLimitSeconds * 1000 - (Date.now() - (this.startedAt || Date.now())));
-        this.durationTimer = window.setTimeout(() => this.limitStop('DURATION_LIMIT'), remaining);
+        this.setDurationTimer(remaining);
         void this.persist();
       }
     } catch {
+      if (this.initialRestoreRevoked || epoch !== this.captureEpoch) return;
       this.blockedConfirmed = true;
       this.state = 'ERROR';
       this.stopCode = 'RETENTION_FAILURE';
@@ -289,6 +431,7 @@ export class LiveCollector {
   }
 
   private persist(): Promise<boolean> {
+    if (this.captureBlocked() || this.needsEmptyClaim) return Promise.resolve(false);
     const snapshot = this.snapshot();
     this.queuedSnapshot = snapshot;
     const result = new Promise<boolean>((resolve) => this.writeWaiters.push({ revision: snapshot.revision, sessionId: snapshot.sessionId, resolve }));
@@ -297,7 +440,8 @@ export class LiveCollector {
   }
 
   private async flushSnapshot(): Promise<void> {
-    if (this.sendingSnapshot || !this.queuedSnapshot) return;
+    if (this.captureBlocked() || this.needsEmptyClaim || this.sendingSnapshot || !this.queuedSnapshot) return;
+    const epoch = this.captureEpoch;
     const snapshot = structuredClone(this.queuedSnapshot);
     this.queuedSnapshot = null;
     this.sendingSnapshot = true;
@@ -309,6 +453,7 @@ export class LiveCollector {
       const reply = await browser.runtime.sendMessage({
         type: 'XFI_SESSION_WRITE',
         clientId: this.clientId,
+        clearEpoch: epoch,
         snapshot,
       }) as { ok?: boolean; error?: string; lastSavedAt?: string; localBackupFailed?: boolean };
       saved = reply?.ok === true;
@@ -316,6 +461,7 @@ export class LiveCollector {
       savedAt = typeof reply?.lastSavedAt === 'string' ? reply.lastSavedAt : null;
       backupFailed = reply?.localBackupFailed === true;
     } catch { /* Handled below if this belongs to the active session. */ }
+    if (epoch !== this.captureEpoch) return;
     if (
       saved &&
       snapshot.revision > this.clearedRevision &&
@@ -341,33 +487,38 @@ export class LiveCollector {
 
   private async clearPersisted(discardedSessionId: string | null): Promise<boolean> {
     if (!discardedSessionId) return true;
+    const epoch = this.captureEpoch;
     const revision = ++this.revision;
     try {
       const reply = await browser.runtime.sendMessage({
         type: 'XFI_SESSION_CLEAR',
+        clearEpoch: epoch,
         clientId: this.clientId,
         revision,
         sessionId: discardedSessionId,
       }) as { ok?: boolean; stale?: boolean };
+      if (epoch !== this.captureEpoch) return false;
       if (reply?.ok && !reply.stale) {
         this.clearedRevision = revision;
         return true;
       }
     } catch { /* Mark prior session blocked below. */ }
-    this.blockDiscardedSession(discardedSessionId);
+    if (epoch === this.captureEpoch) this.blockDiscardedSession(discardedSessionId);
     return false;
   }
 
   private blockDiscardedSession(sessionId: string | null): void {
     if (!sessionId) return;
+    const epoch = this.captureEpoch;
     try {
       void browser.runtime.sendMessage({
         type: 'XFI_SESSION_FAIL_CLOSED',
         clientId: this.clientId,
+        clearEpoch: epoch,
         revision: ++this.revision,
         sessionId,
       }).then((reply: { ok?: boolean }) => {
-        if (reply?.ok && (!this.sessionId || this.sessionId === sessionId)) this.blockedConfirmed = true;
+        if (epoch === this.captureEpoch && reply?.ok && (!this.sessionId || this.sessionId === sessionId)) this.blockedConfirmed = true;
       }, () => undefined);
     } catch { /* Background unavailable. */ }
   }
@@ -382,14 +533,16 @@ export class LiveCollector {
     this.stoppedAt = Date.now();
     this.state = 'ERROR';
     this.event('RETENTION_FAILURE', reason);
+    const epoch = this.captureEpoch;
     try {
       void browser.runtime.sendMessage({
         type: 'XFI_SESSION_FAIL_CLOSED',
         clientId: this.clientId,
+        clearEpoch: epoch,
         revision: ++this.revision,
         sessionId,
       }).then((reply: { ok?: boolean }) => {
-        if (reply?.ok && this.sessionId === sessionId) this.blockedConfirmed = true;
+        if (epoch === this.captureEpoch && reply?.ok && this.sessionId === sessionId) this.blockedConfirmed = true;
       }, () => undefined);
     } catch { /* Active page remains stopped. */ }
   }
@@ -457,6 +610,7 @@ export class LiveCollector {
   }
 
   async start(opts: {
+    clearEpoch?: number;
     autoScroll?: boolean;
     scrollRate?: number;
     backgroundCapture?: boolean;
@@ -466,7 +620,31 @@ export class LiveCollector {
     durationMinutes?: number;
     autoExportOnDuration?: boolean;
   } = {}): Promise<CollectorResponse> {
+    const epoch = this.captureEpoch;
+    if (!(await this.syncCaptureClearState()) || epoch !== this.captureEpoch ||
+        (opts.clearEpoch !== undefined && opts.clearEpoch !== epoch)) {
+      return this.response(false, 'CAPTURE_CLEAR_PENDING');
+    }
     if (!['ARMED', 'STOPPED'].includes(this.state)) return this.response(false, 'INVALID_STATE');
+    if (this.needsEmptyClaim) {
+      if (this.claimToken) return this.response(false, 'START_PENDING');
+      const token = {};
+      this.claimToken = token;
+      try {
+        const reply = await browser.runtime.sendMessage({
+          type: 'XFI_SESSION_READ', clientId: this.clientId, documentStartedAt: this.documentStartedAt,
+          clearEpoch: epoch, claimEmpty: true,
+        }) as { snapshot?: CollectorSessionSnapshot | null; blocked?: boolean } | undefined;
+        if (this.claimToken !== token || epoch !== this.captureEpoch || this.captureBlocked() ||
+            !reply || reply.blocked || reply.snapshot !== null) {
+          return this.response(false, 'CAPTURE_CLAIM_FAILED');
+        }
+        this.needsEmptyClaim = false;
+      } catch { return this.response(false, 'CAPTURE_CLAIM_FAILED'); }
+      finally { if (this.claimToken === token) this.claimToken = null; }
+    }
+    if (epoch !== this.captureEpoch || this.captureBlocked() || !['ARMED', 'STOPPED'].includes(this.state))
+      return this.response(false, 'CAPTURE_CLEAR_PENDING');
     const challenge = challengeCode();
     if (challenge) {
       this.hardStop(challenge);
@@ -505,8 +683,9 @@ export class LiveCollector {
     this.sessionId = randomId('live-dom');
     this.event('SESSION_STARTED', sourceEventDetail(this.sourceSlug));
     this.attach();
-    this.durationTimer = window.setTimeout(() => this.limitStop('DURATION_LIMIT'), this.durationLimitSeconds * 1000);
+    this.setDurationTimer(this.durationLimitSeconds * 1000);
     const saved = await this.persist();
+    if (epoch !== this.captureEpoch) return this.response(false, 'CAPTURE_EPOCH_CHANGED');
     if (!saved || this.state !== 'CAPTURING') {
       return this.response(false, !saved ? 'SESSION_STORAGE_WRITE_FAILED' : 'STATE_CHANGED');
     }
@@ -519,7 +698,9 @@ export class LiveCollector {
     return this.response(true);
   }
 
-  expireDuration(): CollectorResponse {
+  expireDuration(clearEpoch?: number, sessionId?: string): CollectorResponse {
+    if (this.captureBlocked() || (clearEpoch !== undefined && clearEpoch !== this.captureEpoch) ||
+        (sessionId !== undefined && sessionId !== this.sessionId)) return this.response(false, 'CAPTURE_EPOCH_CHANGED');
     this.stopScrollInternal('DURATION_LIMIT');
     if (['CAPTURING', 'PAUSED', 'PAUSED_HIDDEN'].includes(this.state)) {
       this.limitStop('DURATION_LIMIT');
@@ -638,7 +819,10 @@ export class LiveCollector {
       }
       this.scrollPauseReason = 'WAITING_FOR_FEED';
     }
-    this.scrollWatchTimer = window.setTimeout(() => this.tickScroll(), 500);
+    const epoch = this.captureEpoch;
+    this.scrollWatchTimer = window.setTimeout(() => {
+      if (epoch === this.captureEpoch && !this.captureBlocked()) this.tickScroll();
+    }, 500);
   }
 
   async pause(): Promise<CollectorResponse> {
@@ -660,6 +844,7 @@ export class LiveCollector {
     durationMinutes?: number;
     autoExportOnDuration?: boolean;
   } = {}): Promise<CollectorResponse> {
+    const epoch = this.captureEpoch;
     if (this.state !== 'PAUSED' && this.state !== 'PAUSED_HIDDEN') {
       return this.response(false, 'INVALID_STATE');
     }
@@ -680,8 +865,9 @@ export class LiveCollector {
     this.event('SESSION_CONTINUED', 'RESUMED_USER');
     this.attach();
     const remaining = Math.max(0, this.durationLimitSeconds * 1000 - (Date.now() - (this.startedAt || Date.now())));
-    this.durationTimer = window.setTimeout(() => this.limitStop('DURATION_LIMIT'), remaining);
+    this.setDurationTimer(remaining);
     const saved = await this.persist();
+    if (epoch !== this.captureEpoch) return this.response(false, 'CAPTURE_EPOCH_CHANGED');
     if (!saved || this.state !== 'CAPTURING') {
       return this.response(false, !saved ? 'SESSION_STORAGE_WRITE_FAILED' : 'STATE_CHANGED');
     }
@@ -714,10 +900,12 @@ export class LiveCollector {
   }
 
   async discard(): Promise<CollectorResponse> {
+    const epoch = this.captureEpoch;
     this.detach();
     const discardedSessionId = this.sessionId;
     this.state = 'PAUSED_HIDDEN';
     const cleared = await this.clearPersisted(discardedSessionId);
+    if (epoch !== this.captureEpoch) return this.response(false, 'CAPTURE_EPOCH_CHANGED');
     if (!cleared) {
       this.state = 'ERROR';
       this.stopCode = 'RETENTION_FAILURE';
@@ -740,11 +928,15 @@ export class LiveCollector {
   }
 
   async exportPacket(): Promise<CollectorResponse> {
+    const epoch = this.captureEpoch;
+    if (this.captureBlocked() || this.needsEmptyClaim) return this.response(false, 'CAPTURE_CLEAR_PENDING');
     const committed = this.committedSnapshot;
     if (!committed?.sessionId || !committed.startedAt || committed.observations.length === 0) {
       return this.response(false, 'NOTHING_TO_EXPORT');
     }
     const { json, totalBytes } = await buildV2Envelope(committed);
+    if (epoch !== this.captureEpoch || this.captureBlocked() || this.needsEmptyClaim)
+      return this.response(false, 'CAPTURE_EPOCH_CHANGED');
     if (totalBytes + 1 > LIMITS.maxPacketBytes) {
       this.limitStop('PACKET_LIMIT');
       return this.response(false, 'PACKET_LIMIT');
@@ -762,6 +954,7 @@ export class LiveCollector {
   }
 
   exportChunk(id: string, index: number): CollectorResponse {
+    if (this.captureBlocked() || this.needsEmptyClaim) return this.response(false, 'CAPTURE_CLEAR_PENDING');
     const snapshot = this.exportSnapshot;
     if (!snapshot || id !== snapshot.id || !Number.isInteger(index) || index < 0 || index >= snapshot.chunks.length) {
       return this.response(false, 'INVALID_EXPORT_CHUNK');
@@ -777,6 +970,7 @@ export class LiveCollector {
   }
 
   async completeRollover(sessionId: string): Promise<CollectorResponse> {
+    const epoch = this.captureEpoch;
     if (this.state !== 'ROLLING_OVER' || this.sessionId !== sessionId) return this.response(false, 'STALE_ROLLOVER');
     const completed = this.observations.length;
     const completedRepeats = this.repeatSightingCount;
@@ -816,9 +1010,10 @@ export class LiveCollector {
     this.event(shouldStop ? 'STOPPED_USER' : 'SESSION_CONTINUED', sourceEventDetail(this.sourceSlug));
     if (!shouldStop) {
       this.attach();
-      this.durationTimer = window.setTimeout(() => this.limitStop('DURATION_LIMIT'), this.durationLimitSeconds * 1000);
+      this.setDurationTimer(this.durationLimitSeconds * 1000);
     } else this.stoppedAt = Date.now();
     const saved = await this.persist();
+    if (epoch !== this.captureEpoch) return this.response(false, 'CAPTURE_EPOCH_CHANGED');
     this.rollingOver = false;
     this.stopAfterRollover = false;
     this.resumeScrollAfterRollover = false;
@@ -830,22 +1025,25 @@ export class LiveCollector {
 
   private async rollover(reason: string): Promise<void> {
     if (this.rollingOver || this.state !== 'CAPTURING' || !this.sessionId) return;
+    const epoch = this.captureEpoch;
     this.rollingOver = true;
     this.resumeScrollAfterRollover = this.autoScroll;
     this.state = 'ROLLING_OVER';
     this.event('PART_ROLLOVER', reason);
     this.detach();
     const saved = await this.persist();
+    if (epoch !== this.captureEpoch) return;
     if (!saved) { this.rollingOver = false; return; }
     try {
       const reply = await browser.runtime.sendMessage({
         type: 'XFI_AUTO_SAVE_EXPORT',
         clientId: this.clientId,
+        clearEpoch: epoch,
         sessionId: this.sessionId,
       }) as { ok?: boolean; error?: string };
-      if (reply?.ok) return;
+      if (epoch !== this.captureEpoch || reply?.ok) return;
       this.stopCode = reply?.error || 'AUTO_EXPORT_FAILED';
-    } catch { this.stopCode = 'AUTO_EXPORT_FAILED'; }
+    } catch { if (epoch !== this.captureEpoch) return; this.stopCode = 'AUTO_EXPORT_FAILED'; }
     this.rollingOver = false;
     this.stopAfterRollover = false;
     this.detach();
@@ -928,7 +1126,9 @@ export class LiveCollector {
     if (this.state !== 'CAPTURING' || this.intersectionObserver || this.mutationObserver) return;
     const challenge = challengeCode();
     if (challenge) return void this.hardStop(challenge);
+    const epoch = this.captureEpoch;
     this.intersectionObserver = new IntersectionObserver((entries) => {
+      if (epoch !== this.captureEpoch || this.captureBlocked()) return;
       for (const entry of entries) {
         const effective = entry.isIntersecting ? Math.max(entry.intersectionRatio, viewportVisibilityRatio(entry.target)) : 0;
         this.ratios.set(entry.target, effective);
@@ -940,6 +1140,7 @@ export class LiveCollector {
       }
     }, { threshold: [0, 0.1, 0.25, LIMITS.minimumVisibilityRatio, 1] });
     this.mutationObserver = new MutationObserver((mutations) => {
+      if (epoch !== this.captureEpoch || this.captureBlocked()) return;
       const challengeNow = challengeCode();
       if (challengeNow) return void this.hardStop(challengeNow);
       const changed = new Set<Element>();
@@ -992,7 +1193,7 @@ export class LiveCollector {
   }
 
   private process(article: Element): void {
-    if (this.state !== 'CAPTURING' || !this.sessionId || !this.startedAt) return;
+    if (this.captureBlocked() || this.needsEmptyClaim || this.state !== 'CAPTURING' || !this.sessionId || !this.startedAt) return;
     const measuredRatio = viewportVisibilityRatio(article);
     const ratio = Math.min(this.ratios.get(article) || 0, measuredRatio);
     if (ratio < LIMITS.minimumVisibilityRatio || (!this.backgroundCapture && document.visibilityState !== 'visible')) {
@@ -1295,14 +1496,16 @@ export class LiveCollector {
     this.state = 'LIMIT_REACHED';
     this.event(code);
     const shouldExport = code === 'DURATION_LIMIT' && this.autoExportOnDuration && this.observations.length > 0 && !!this.sessionId;
+    const epoch = this.captureEpoch;
     const savedSessionId = this.sessionId;
     const persisted = this.persist();
     if (shouldExport && savedSessionId) {
       void persisted.then((ok) => {
-        if (ok) {
+        if (ok && epoch === this.captureEpoch && this.sessionId === savedSessionId) {
           void browser.runtime.sendMessage({
             type: 'XFI_AUTO_SAVE_EXPORT',
             clientId: this.clientId,
+            clearEpoch: epoch,
             sessionId: savedSessionId,
           }).catch(() => undefined);
         }
@@ -1427,12 +1630,16 @@ export default defineContentScript({
       new ActiveCaptureBadge(collector);
       // Check for a one-shot start armed by Refresh-before-start or a scheduled alarm.
       try {
+        const epoch = collector.currentClearEpoch();
         const pending = await browser.runtime.sendMessage({
           type: 'XFI_CONSUME_PENDING_START',
           documentStartedAt: performance.timeOrigin,
+          clearEpoch: epoch,
         }) as { start?: boolean; options?: Parameters<LiveCollector['start']>[0] } | undefined;
-        if (pending?.start && pending.options && ['ARMED', 'STOPPED'].includes(collector.status().state)) {
-          window.setTimeout(() => { void collector.start(pending.options); }, 800);
+        if (epoch === collector.currentClearEpoch() && pending?.start && pending.options && ['ARMED', 'STOPPED'].includes(collector.status().state)) {
+          window.setTimeout(() => {
+            if (epoch === collector.currentClearEpoch()) void collector.start({ ...pending.options, clearEpoch: epoch });
+          }, 800);
         }
       } catch { /* No pending start. */ }
     });
@@ -1444,8 +1651,19 @@ export default defineContentScript({
     });
     browser.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
       if (sender.id !== browser.runtime.id || !message || typeof message !== 'object' || !('type' in message)) return undefined;
+      if ((message as { type: string }).type === 'XFI_INVALIDATE_CAPTURE') {
+        const epoch = (message as { clearEpoch?: number }).clearEpoch;
+        sendResponse(collector.invalidateCapture(typeof epoch === 'number' ? epoch : -1));
+        return true;
+      }
       const command = message as CollectorCommand;
+      const epoch = collector.currentClearEpoch();
       void collector.ready().then(async () => {
+        if (!(await collector.syncCaptureClearState()) || epoch !== collector.currentClearEpoch() ||
+            (command.clearEpoch !== undefined && command.clearEpoch !== epoch)) {
+          sendResponse({ ok: false, status: collector.status(), error: 'CAPTURE_CLEAR_PENDING' });
+          return;
+        }
         switch (command.type) {
           case 'XFI_STATUS': sendResponse(collector.messageStatus()); break;
           case 'XFI_START': sendResponse(await collector.start(command)); break;
@@ -1454,7 +1672,7 @@ export default defineContentScript({
           case 'XFI_SCROLL_START': sendResponse(collector.startScroll(command.scrollRate)); break;
           case 'XFI_SCROLL_STOP': sendResponse(collector.stopScroll()); break;
           case 'XFI_SCROLL_RATE': sendResponse(collector.setScrollRate(command.scrollRate)); break;
-          case 'XFI_DURATION_EXPIRED': sendResponse(collector.expireDuration()); break;
+          case 'XFI_DURATION_EXPIRED': sendResponse(collector.expireDuration(command.clearEpoch, command.sessionId)); break;
           case 'XFI_STOP': sendResponse(await collector.stop()); break;
           case 'XFI_EXPORT': sendResponse(await collector.exportPacket()); break;
           case 'XFI_EXPORT_CHUNK': sendResponse(collector.exportChunk(command.exportId, command.index)); break;

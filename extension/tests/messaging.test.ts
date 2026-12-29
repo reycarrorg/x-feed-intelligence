@@ -3,7 +3,10 @@ import { expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ addListener: vi.fn() }));
 
 vi.mock('wxt/browser', () => ({
-  browser: { runtime: { id: 'test-extension', sendMessage: vi.fn(async () => ({ snapshot: null })), onMessage: { addListener: mocks.addListener } } },
+  browser: {
+    runtime: { id: 'test-extension', sendMessage: vi.fn(async () => ({ snapshot: null })), onMessage: { addListener: mocks.addListener } },
+    storage: { local: { get: vi.fn(async () => ({})) } },
+  },
 }));
 
 it('responds to popup commands through the callback on Chromium and ignores other senders', async () => {

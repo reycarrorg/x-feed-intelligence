@@ -99,12 +99,15 @@ export function startOwnedExport(
   url: string,
   continuousPart = false,
   sourceSlug = 'capture',
+  beforeDownload?: () => void,
 ): Promise<{ id: number; sequence: number; filename: string }> {
   return inLedgerOrder(async () => {
     const ledger = await read();
     const sequence = ledger.nextSequence;
     const settings = await getSettings();
     const leafName = expectedExportFilename(sequence, sourceSlug);
+    // Keep the caller's synchronous fence adjacent to irreversible dispatch.
+    beforeDownload?.();
     const id = await browser.downloads.download({
       url,
       filename: `${settings.exportSubfolder}/${leafName}`,

@@ -105,6 +105,46 @@ beforeEach(() => {
 });
 
 describe('consumer popup experience', () => {
+  it('distinguishes in-flight saves from failed writes and keeps the saved count exportable', async () => {
+    const status: CollectorStatus = {
+      ...baseStatus, state: 'CAPTURING', sessionId: 'quota-session', observationCount: 1, totalObservationCount: 1,
+      pendingObservationCount: 1, pendingChanges: true,
+    };
+    mocks.sendMessage.mockResolvedValue({ ok: true, status });
+    await import('../entrypoints/popup/main');
+    const badge = document.querySelector<HTMLElement>('#pending-badge')!;
+    await vi.waitFor(() => expect(badge.textContent).toBe('1 saving…'));
+    expect(badge.hidden).toBe(false);
+
+    status.pendingState = 'ERROR';
+    status.pendingPersistenceFailure = true;
+    tick();
+    await vi.waitFor(() => expect(badge.textContent).toBe('1 unsaved'));
+    expect(badge.hidden).toBe(false);
+    expect(document.querySelector('#distinct-count')?.textContent).toBe('1');
+    expect(document.querySelector('#primary-action')?.textContent).toBe('Export saved posts');
+
+    status.state = 'ERROR';
+    status.pendingState = null;
+    status.pendingPersistenceFailure = false;
+    status.pendingChanges = false;
+    status.hardStopCode = 'RETENTION_FAILURE';
+    tick();
+    await vi.waitFor(() => expect(document.querySelector('#diagnostic-line')?.textContent).toContain('RETENTION_FAILURE'));
+    expect(badge.textContent).toBe('1 unsaved');
+    expect(document.querySelector('#distinct-count')?.textContent).toBe('1');
+    expect(document.querySelector('#primary-action')?.textContent).toBe('Export saved posts');
+  });
+
+  it('does not show a saving badge for a failed state change without new posts', async () => {
+    mocks.sendMessage.mockResolvedValue({ ok: true, status: {
+      ...baseStatus, state: 'CAPTURING', pendingState: 'ERROR', pendingChanges: true, pendingPersistenceFailure: true,
+    } });
+    await import('../entrypoints/popup/main');
+    await vi.waitFor(() => expect(document.querySelector('#state-label')?.textContent).toBe('Needs attention'));
+    expect(document.querySelector<HTMLElement>('#pending-badge')!.hidden).toBe(true);
+  });
+
   it('shows skippable first-run onboarding and opens the offline demo without X permission', async () => {
     mocks.localData.set('xfi_settings_v1', { exportSubfolder: 'XFI', showPageBadge: true, onboardingDone: false });
     mocks.contains.mockResolvedValue(false);
@@ -166,6 +206,7 @@ describe('consumer popup experience', () => {
     await vi.waitFor(() => expect(document.querySelector('#state-label')?.textContent).toBe('Capturing'));
     expect(mocks.sendMessage).toHaveBeenCalledWith(7, {
       type: 'XFI_START',
+      clearEpoch: 0,
       autoScroll: true,
       scrollRate: 360,
       backgroundCapture: false,
@@ -289,6 +330,32 @@ describe('consumer popup experience', () => {
     (document.querySelector('#clear-confirm-btn') as HTMLButtonElement).click();
     await vi.waitFor(() => expect(mocks.runtimeSend).toHaveBeenCalledWith({ type: 'XFI_CLEAR_LOCAL_DATA' }));
     expect(document.querySelector('#feedback')?.textContent).toContain('Downloads remain on your device');
+  });
+
+  it('shows missing Clear acknowledgments beside Retry in the visible Settings dialog', async () => {
+    let clears = 0;
+    mocks.runtimeSend.mockImplementation(async ({ type }: { type: string }) => {
+      if (type === 'XFI_GET_OVERVIEW') return emptyOverview;
+      if (type === 'XFI_CLEAR_LOCAL_DATA') {
+        return ++clears === 1 ? { ok: false, error: 'COLLECTOR_CLEAR_ACK_PENDING' } : { ok: true };
+      }
+      return undefined;
+    });
+    await import('../entrypoints/popup/main');
+    await vi.waitFor(() => expect(document.querySelector('#tab-bar')?.hasAttribute('hidden')).toBe(false));
+    (document.querySelector('#tab-settings') as HTMLButtonElement).click();
+    (document.querySelector('#clear-data-trigger') as HTMLButtonElement).click();
+    const confirm = document.querySelector<HTMLButtonElement>('#clear-confirm-btn')!;
+    const notice = document.querySelector('#clear-confirm-feedback')!;
+    confirm.click();
+    await vi.waitFor(() => expect(confirm.textContent).toBe('Retry clear'));
+    expect(notice.textContent).toContain('Close or reload those tabs, then retry');
+    expect(notice.closest('[hidden]')).toBeNull();
+    expect(document.activeElement).toBe(confirm);
+    confirm.click();
+    await vi.waitFor(() => expect(document.querySelector('#feedback')?.textContent).toContain('Downloads remain'));
+    expect(notice.closest('[hidden]')).not.toBeNull();
+    expect(confirm.textContent).toBe('Yes, clear data');
   });
 
   it('switches across Quick feeds and imports, filters, and reviews ChatGPT recommendations in Actions', async () => {

@@ -2,25 +2,19 @@
 
 X Feed Intelligence is a local-first project for turning user-supplied X/Twitter feed recordings or explicitly captured visible posts into a deduplicated, source-verified signal report.
 
-## Development checkpoint — 2026-12-24
+## Development checkpoint — 2026-12-25
 
-Under active development. The local durability checkpoint reported 141 synthetic tests, typecheck and Chromium/Firefox builds passing; recovery metadata and durable-count follow-ups are still open. Findings from local development do not establish published source/package parity.
+Active local-first development; this README describes the checked-in source, not a newly released extension. Separate isolated candidates for two-tab recovery ordering and test-harness compatibility passed 81/81 synthetic extension checks and typecheck. A distinct incremental-analysis candidate passed six focused checks; retained-data scanning still prevents a total O(delta) read-work claim.
 
-- [Current development record and complete open issue/PR inventory](docs/DEVELOPMENT_CHECKPOINT_2026-12-24.md)
-- [Issues (3 open at checkpoint)](https://github.com/reycarrorg/x-feed-intelligence/issues)
-- [Pull requests (23 open at checkpoint)](https://github.com/reycarrorg/x-feed-intelligence/pulls)
+A further isolated core review tested unique per-post author attribution and Windows read-only SQLite URI handling. The focused suite completed with 22 passes and two environment-limited symlink skips. These are candidate checks, not integrated production or whole-app performance evidence.
 
-### Remaining acceptance work
+- [December 24 development record](docs/DEVELOPMENT_CHECKPOINT_2026-12-24.md)
+- [#29 — capture durability and interrupted writes](https://github.com/reycarrorg/x-feed-intelligence/issues/29)
+- [#30 — consumer capture/export/import acceptance](https://github.com/reycarrorg/x-feed-intelligence/issues/30)
+- [#31 — incremental analysis and bounded lifecycle](https://github.com/reycarrorg/x-feed-intelligence/issues/31)
+- [Issues](https://github.com/reycarrorg/x-feed-intelligence/issues) · [Pull requests](https://github.com/reycarrorg/x-feed-intelligence/pulls)
 
-- [#31: Incremental analysis and bounded local data lifecycle](https://github.com/reycarrorg/x-feed-intelligence/issues/31)
-- [#30: Consumer acceptance: reliable capture, export, analysis and import](https://github.com/reycarrorg/x-feed-intelligence/issues/30)
-- [#29: Verify capture durability and recovery under interrupted writes](https://github.com/reycarrorg/x-feed-intelligence/issues/29)
-
-### Pull request review
-
-23 open pull requests (including 0 drafts). Review individually against the current development checkpoint; open does not mean approved or merged.
-
-Project goals prioritize local processing, privacy, transparent source, performance and practical quality-of-life improvements where applicable. Installation and usage instructions below describe the repository's verified or documented baseline; local work and pending reviews are not a consumer-ready release. Existing licenses and third-party notices continue to apply.
+Review overlapping optimization PRs individually before merging. Real browser lifecycle, recovery on supported platforms, final source/package parity and consumer acceptance remain open. No automatic engagement, private account data or release approval is implied.
 
 ## Status
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import re
@@ -24,7 +23,7 @@ def pretty_bytes(value: object) -> bytes:
 
 
 def digest(value: dict, field: str = "content_digest") -> str:
-    clone = copy.deepcopy(value)
+    clone = value.copy()
     clone.pop(field, None)
     return "sha256:" + hashlib.sha256(canonical_bytes(clone)).hexdigest()
 
@@ -131,32 +130,55 @@ def _semantic_tokens(observation: dict) -> tuple[tuple[str, ...], tuple[str, ...
         if value
     )
     structured.extend(["review required", observation["promotion"]["status"]])
+    # ASCII absence is decisive only for ASCII input. Keep Unicode case folding
+    # and the longest-first replacement order for overlapping field values.
+    ascii_text = text.lower() if text.isascii() else None
     for value in sorted(structured, key=len, reverse=True):
         normalized = normalized_text(value)
+        if ascii_text is not None and normalized and normalized.isascii() and normalized.lower() not in ascii_text:
+            continue
         if normalized:
             text = re.sub(r"(?<!\w)" + re.escape(normalized) + r"(?!\w)", " ", text, flags=re.IGNORECASE)
+            if ascii_text is not None:
+                ascii_text = text.lower()
     return _tokens(normalized_text(text) or "")
 
 
 def has_merge_conflict(existing: list[dict], candidate: dict, method: str | None = None) -> bool:
     values = [*existing, candidate]
-    sets = [
-        {item.get("platform_post_id") for item in values if item.get("platform_post_id")},
-        {item["promotion"]["status"] for item in values},
-        {media_key(item) for item in values if item["media"]},
-        {_relationship_signature(item) for item in values},
-        {_semantic_tokens(item)[0] for item in values},
-        {_semantic_tokens(item)[1] for item in values},
-    ]
+    # Check the entire group, including any disagreement between older entries.
+    if len({item.get("platform_post_id") for item in values if item.get("platform_post_id")}) > 1:
+        return True
+    if len({item["promotion"]["status"] for item in values}) > 1:
+        return True
     if method != "platform_id":
-        sets.extend([
-            {primary_author(item) for item in values if primary_author(item)},
-            {item.get("displayed_timestamp") for item in values if item.get("displayed_timestamp")},
-        ])
-    return any(len(group) > 1 for group in sets)
+        if len({item.get("displayed_timestamp") for item in values if item.get("displayed_timestamp")}) > 1:
+            return True
+        if len({author for item in values if (author := primary_author(item))}) > 1:
+            return True
+    if len({media_key(item) for item in values if item["media"]}) > 1:
+        return True
+    if len({_relationship_signature(item) for item in values}) > 1:
+        return True
+
+    # Numbers and negations both matter. Extract the pair only once per item.
+    baseline = _semantic_tokens(values[0])
+    return any(_semantic_tokens(item) != baseline for item in values[1:])
 
 
 def levenshtein(left: str, right: str) -> int:
+    if left == right:
+        return 0
+    start = 0
+    limit = min(len(left), len(right))
+    while start < limit and left[start] == right[start]:
+        start += 1
+    end = 0
+    while end < limit - start and left[-end - 1] == right[-end - 1]:
+        end += 1
+    left, right = left[start:len(left) - end], right[start:len(right) - end]
+    if not left or not right:
+        return len(left) + len(right)
     if len(left) < len(right):
         left, right = right, left
     previous = list(range(len(right) + 1))

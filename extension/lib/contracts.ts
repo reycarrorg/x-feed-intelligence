@@ -2,6 +2,21 @@ export const COLLECTOR_VERSION = 'hybrid-extension-0.8.0';
 export const PARSER_VERSION = 'visible-x-dom-0.5.0';
 export const EXACT_ORIGIN = 'https://x.com';
 export const STORAGE_SCHEMA_VERSION = 2;
+export const CAPTURE_CLEAR_KEY = 'xfi_capture_clear_pending_v1';
+export type CaptureClearState = { epoch: number; phase: 'ready' | 'clearing'; pendingTabs: number[] };
+export function parseCaptureClearState(raw: unknown): CaptureClearState {
+  if (raw === undefined) return { epoch: 0, phase: 'ready', pendingTabs: [] };
+  // Treat an interrupted phase-1 deletion as pending, never as ready.
+  if (raw === true) return { epoch: 0, phase: 'clearing', pendingTabs: [] };
+  const value = raw as Partial<CaptureClearState> | null;
+  if (!value || !Number.isSafeInteger(value.epoch) || (value.epoch ?? -1) < 0 ||
+      (value.phase !== 'clearing' && value.phase !== 'ready') || !Array.isArray(value.pendingTabs) ||
+      !value.pendingTabs.every((tabId) => Number.isSafeInteger(tabId) && tabId >= 0) ||
+      (value.phase === 'ready' && value.pendingTabs.length !== 0)) {
+    throw new Error('INVALID_CAPTURE_CLEAR_STATE');
+  }
+  return value as CaptureClearState;
+}
 
 export const LIMITS = Object.freeze({
   minimumVisibilityRatio: 0.5,
@@ -119,6 +134,8 @@ export interface CollectorSessionSnapshot {
 }
 
 export interface StartOptions {
+  // Internal generation for scheduled starts; ordinary caller settings omit it.
+  clearEpoch?: number;
   autoScroll?: boolean;
   scrollRate?: number;
   backgroundCapture?: boolean;
@@ -168,6 +185,7 @@ export interface RecoverySummary {
 }
 
 export interface BackgroundOverview {
+  clearEpoch?: number | null;
   lastExport: VerifiedExportRecord | null;
   exportCount: number;
   recovery: RecoverySummary | null;
@@ -192,7 +210,7 @@ export interface SaveExportReply {
   error?: string;
 }
 
-export type CollectorCommand =
+export type CollectorCommand = (
   | { type: 'XFI_STATUS' }
   | ({ type: 'XFI_START' } & StartOptions)
   | { type: 'XFI_PAUSE' }
@@ -200,13 +218,13 @@ export type CollectorCommand =
   | { type: 'XFI_SCROLL_START'; scrollRate?: number }
   | { type: 'XFI_SCROLL_STOP' }
   | { type: 'XFI_SCROLL_RATE'; scrollRate: number }
-  | { type: 'XFI_DURATION_EXPIRED' }
+  | { type: 'XFI_DURATION_EXPIRED'; clearEpoch?: number; sessionId?: string }
   | { type: 'XFI_STOP' }
   | { type: 'XFI_EXPORT' }
   | { type: 'XFI_EXPORT_CHUNK'; exportId: string; index: number }
   | { type: 'XFI_EXPORT_RELEASE'; exportId: string }
   | { type: 'XFI_ROLLOVER_COMPLETE'; sessionId: string }
-  | { type: 'XFI_DISCARD' };
+  | { type: 'XFI_DISCARD' }) & { clearEpoch?: number };
 
 export interface CollectorResponse {
   ok: boolean;

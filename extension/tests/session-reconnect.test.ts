@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({ sendMessage: vi.fn(), addListener: vi.fn() }));
 
-vi.mock('wxt/browser', () => ({ browser: { runtime: { id: 'test-extension', sendMessage: mocks.sendMessage, onMessage: { addListener: mocks.addListener } } } }));
+vi.mock('wxt/browser', () => ({ browser: { storage: { local: { get: vi.fn(async () => ({})) } }, runtime: { id: 'test-extension', sendMessage: mocks.sendMessage, onMessage: { addListener: mocks.addListener } } } }));
 vi.mock('../lib/parser', () => ({
   SELECTORS: { post: 'article' }, viewportVisibilityRatio: () => 1, cardAreaVisibilityRatio: () => 1,
   parseCard: () => ({ platformPostId: '42', canonicalPermalink: 'https://x.com/example/status/42', handle: 'example', displayName: 'Example', displayedTimestamp: 'now', visibleText: 'same visible post', promotion: 'organic', promotionEvidence: 'none', media: [], quote: null, outboundLinks: [], uncertaintyCodes: [], preview: { grade: 'B', reasons: [] } }),
@@ -67,8 +67,8 @@ describe('page-refresh reconnect', () => {
     expect(mocks.sendMessage).toHaveBeenCalledTimes(1);
   });
 
-  it('restores a blocked snapshot for export but never resumes capture', async () => {
-    const snapshot = { revision: 3, state: 'CAPTURING', sessionId: 'safe-session',
+  it.each(['CAPTURING', 'ROLLING_OVER'])('restores a blocked %s snapshot for export without writing or resuming capture', async (state) => {
+    const snapshot = { revision: 3, state, sessionId: 'safe-session',
       observations: [{ observation_id: 'safe-post', session_id: 'safe-session', promotion: { status: 'organic' } }],
       events: [], startedAt: Date.now() - 1000, stoppedAt: null, stopCode: null,
       ambiguousCount: 0, promotionCounts: { organic: 1, promoted: 0, ambiguous: 0 }, observationBytes: 100,

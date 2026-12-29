@@ -114,7 +114,10 @@ try {
   await clickControl(popup, "Arm synthetic collector");
   await clickControl(popup, "Start synthetic capture");
   await popup.waitForTimeout(500);
+  await popup.setViewportSize({width: 320, height: 640});
   const first = await clickControl(popup, "Export synthetic packet");
+  requireValue(await popup.locator("#export").isVisible(), "EXPORT_PREVIEW_MISSING");
+  requireValue(await popup.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "EXPORT_PREVIEW_OVERFLOW");
   requireValue(first.result.observations.length === 4, "INITIAL_VISIBLE_SET_MISMATCH");
   await page.evaluate(() => {
     const text = document.querySelector('[data-fixture-card="shared-source-001"] [data-fixture-text]').firstChild;
@@ -137,6 +140,7 @@ try {
   const postStop = await clickControl(popup, "Export synthetic packet");
   requireValue(postStop.snapshot.queueCount === beforeLate && Object.values(postStop.snapshot.effects).every((value) => value === 0), "POST_STOP_EFFECT");
   await clickControl(popup, "Discard synthetic draft");
+  requireValue(await popup.locator("#export").evaluate(node => node.hidden && !node.textContent), "STALE_EXPORT_PREVIEW");
 
   await page.reload({waitUntil: "domcontentloaded"});
   await popup.waitForTimeout(150);

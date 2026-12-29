@@ -1,4 +1,5 @@
 import { browser } from 'wxt/browser';
+import { CAPTURE_CLEAR_KEY, parseCaptureClearState } from '../../lib/contracts';
 import type {
   BackgroundOverview, CollectorCommand, CollectorResponse, CollectorStatus,
   LifecycleState, PlainStatusLabel, RecoverySummary, SaveExportReply, StartOptions,
@@ -115,6 +116,7 @@ const el = {
   revokeAccess: document.querySelector<HTMLButtonElement>('#revoke-access')!,
   clearTrigger: document.querySelector<HTMLButtonElement>('#clear-data-trigger')!,
   clearConfirm: document.querySelector<HTMLElement>('#clear-confirm')!,
+  clearConfirmFeedback: document.querySelector<HTMLElement>('#clear-confirm-feedback')!,
   clearCancel: document.querySelector<HTMLButtonElement>('#clear-cancel')!,
   clearConfirmBtn: document.querySelector<HTMLButtonElement>('#clear-confirm-btn')!,
   diagnosticLine: document.querySelector<HTMLElement>('#diagnostic-line')!,
@@ -129,6 +131,10 @@ let overview: BackgroundOverview | null = null;
 let currentSettings: XfiSettings = DEFAULT_SETTINGS;
 let settingsLoaded = false;
 let busy = false;
+let clearViewGeneration = 0;
+let clearViewPending = false;
+let durableClearPending = false;
+let observedClearEpoch = 0;
 let refreshing = false;
 let primaryKind: PrimaryKind = 'demo';
 let lastExportFailure: { code: string; source: 'live' | 'recovery' } | null = null;
@@ -259,16 +265,25 @@ function setPill(label: PlainStatusLabel): void {
 async function sendToTab(command: CollectorCommand, tabId = activeTab?.id): Promise<CollectorResponse> {
   if (!tabId) throw new Error('NO_ACTIVE_X_TAB');
   try {
-    return await browser.tabs.sendMessage(tabId, command) as CollectorResponse;
+    const scoped = command.type === 'XFI_STATUS' || overview?.clearEpoch == null
+      ? command : { ...command, clearEpoch: overview.clearEpoch };
+    return await browser.tabs.sendMessage(tabId, scoped) as CollectorResponse;
   } catch {
     throw new Error('COLLECTOR_NOT_LOADED');
   }
 }
 
 async function loadOverview(): Promise<void> {
+  const generation = clearViewGeneration;
   try {
     const reply = await browser.runtime.sendMessage({ type: 'XFI_GET_OVERVIEW' }) as BackgroundOverview | undefined;
-    if (reply && typeof reply === 'object') overview = reply;
+    if (generation === clearViewGeneration && !clearViewPending && reply && typeof reply === 'object') {
+      overview = reply;
+      if (typeof reply.clearEpoch === 'number') {
+        observedClearEpoch = Math.max(observedClearEpoch, reply.clearEpoch);
+        durableClearPending = false;
+      } else if (reply.clearEpoch === null) durableClearPending = true;
+    }
   } catch { /* Retry on next poll. */ }
 }
 
@@ -442,10 +457,11 @@ function renderView(): void {
       el.timerBadge.hidden = false;
       el.timerBadge.textContent = `Ends ${formatCountdown(status.remainingSeconds)}`;
     }
+    const saveFailed = status.pendingPersistenceFailure || status.hardStopCode === 'RETENTION_FAILURE';
     if (status.pendingObservationCount > 0) {
       el.pendingBadge.hidden = false;
-      el.pendingBadge.textContent = `${status.pendingObservationCount} saving…`;
-    } else if (status.pendingState || status.pendingChanges) {
+      el.pendingBadge.textContent = `${status.pendingObservationCount} ${saveFailed ? 'unsaved' : 'saving…'}`;
+    } else if (!saveFailed && (status.pendingState || status.pendingChanges)) {
       el.pendingBadge.hidden = false;
       el.pendingBadge.textContent = 'Saving…';
     }
@@ -457,7 +473,7 @@ function renderView(): void {
     }
     if (status.localBackupFailed) {
       el.warningNote.hidden = false;
-      el.warningNote.textContent = 'Restart backup reached its size limit. Export JSON now to keep this capture safe.';
+      el.warningNote.textContent = 'This capture may be missing from the restart backup. Export JSON now to keep this capture safe.';
     }
 
     const diagParts = [`state=${status.state}`, `src=${slug}`];
@@ -474,7 +490,7 @@ function renderView(): void {
       showSecondary({ stop: ['CAPTURING', 'PAUSED', 'PAUSED_HIDDEN'].includes(displayState), newCapture: ['STOPPED', 'LIMIT_REACHED', 'ERROR'].includes(displayState) });
       return;
     }
-    if (status.pendingPersistenceFailure || status.hardStopCode === 'RETENTION_FAILURE') {
+    if (saveFailed) {
       const info = explainCode('RETENTION_FAILURE');
       setPill('Needs attention');
       el.statusTitle.textContent = info.title;
@@ -723,7 +739,8 @@ function renderRecommendations(): void {
 }
 
 async function refresh(): Promise<void> {
-  if (refreshing) return;
+  if (refreshing || clearViewPending) return;
+  const generation = clearViewGeneration;
   refreshing = true;
   try {
     await loadOverview();
@@ -732,15 +749,18 @@ async function refresh(): Promise<void> {
       ? currentWindow
       : await browser.windows.getLastFocused({ windowTypes: ['normal'] });
     const tabs = win.id == null ? [] : await browser.tabs.query({ active: true, windowId: win.id });
+    if (generation !== clearViewGeneration) return;
     const tab = tabs[0];
     activeTab = tab?.id != null ? { id: tab.id, url: tab.url } : null;
     confirmedXTab = false;
     latestStatus = null;
     permissionGranted = await browser.permissions.contains({ origins: [EXACT_PATTERN] });
+    if (generation !== clearViewGeneration) return;
 
     if (permissionGranted && activeTab) {
       try {
         const response = await sendToTab({ type: 'XFI_STATUS' }, activeTab.id);
+        if (generation !== clearViewGeneration) return;
         if (response?.ok && response.status) {
           confirmedXTab = true;
           latestStatus = response.status;
@@ -752,8 +772,9 @@ async function refresh(): Promise<void> {
         confirmedXTab = false;
       }
     }
-    renderView();
+    if (generation === clearViewGeneration) renderView();
   } catch {
+    if (generation !== clearViewGeneration) return;
     confirmedXTab = false;
     latestStatus = null;
     setPill('Needs attention');
@@ -767,15 +788,17 @@ async function refresh(): Promise<void> {
 }
 
 async function runExport(source: 'live' | 'recovery', forceCopy = false): Promise<void> {
-  if (busy) return;
+  if (busy || durableClearPending) return;
+  const generation = clearViewGeneration;
   busy = true;
   el.primaryAction.disabled = true;
   el.secondaryExport.disabled = true;
   setFeedback('Saving JSON and waiting for browser confirmation…', 'info');
   try {
     const reply = source === 'live' && activeTab
-      ? await browser.runtime.sendMessage({ type: 'XFI_SAVE_EXPORT', tabId: activeTab.id, forceCopy }) as SaveExportReply
-      : await browser.runtime.sendMessage({ type: 'XFI_EXPORT_SAVED_SESSION', forceCopy }) as SaveExportReply;
+      ? await browser.runtime.sendMessage({ type: 'XFI_SAVE_EXPORT', tabId: activeTab.id, forceCopy, clearEpoch: overview?.clearEpoch ?? 0 }) as SaveExportReply
+      : await browser.runtime.sendMessage({ type: 'XFI_EXPORT_SAVED_SESSION', forceCopy, clearEpoch: overview?.clearEpoch ?? 0 }) as SaveExportReply;
+    if (generation !== clearViewGeneration) return;
     if (!reply?.ok) {
       const code = reply?.error || 'EXPORT_FAILED';
       lastExportFailure = { code, source };
@@ -788,40 +811,43 @@ async function runExport(source: 'live' | 'recovery', forceCopy = false): Promis
       lastExportedSignature = `${reply.sessionId}:${reply.observationCount}:${latestStatus.state}`;
     }
     await loadOverview();
+    if (generation !== clearViewGeneration) return;
     setFeedback(
       reply.alreadyExported ? `Already saved as ${reply.filename || 'JSON file'}.` : `Saved ${reply.filename || 'JSON file'} to Downloads.`,
       'success',
     );
   } catch {
+    if (generation !== clearViewGeneration) return;
     lastExportFailure = { code: 'EXPORT_FAILED', source };
     setFeedback('Export did not complete. Your posts are still saved—select Retry export.', 'error');
   } finally {
-    busy = false;
-    await refresh();
+    if (generation === clearViewGeneration) { busy = false; await refresh(); }
   }
 }
 
 async function runTabCommand(command: CollectorCommand): Promise<CollectorResponse | null> {
-  if (busy || !activeTab) return null;
+  if (busy || durableClearPending || !activeTab) return null;
+  const generation = clearViewGeneration;
   busy = true;
   el.primaryAction.disabled = true;
   try {
     const response = await sendToTab(command, activeTab.id);
+    if (generation !== clearViewGeneration) return null;
     if (response.status) latestStatus = response.status;
     if (!response.ok) setFeedback(explainCode(response.error).detail, 'error');
     else setFeedback(null);
     return response;
   } catch {
-    setFeedback('Reload this X tab once so XFI can connect, then try again.', 'error');
+    if (generation === clearViewGeneration) setFeedback('Reload this X tab once so XFI can connect, then try again.', 'error');
     return null;
   } finally {
-    busy = false;
-    await refresh();
+    if (generation === clearViewGeneration) { busy = false; await refresh(); }
   }
 }
 
 function currentStartOptions(): StartOptions {
   return {
+    clearEpoch: overview?.clearEpoch ?? 0,
     autoScroll: currentSettings.autoScrollOnStart,
     scrollRate: currentSettings.scrollRate,
     backgroundCapture: currentSettings.backgroundCapture,
@@ -834,6 +860,8 @@ function currentStartOptions(): StartOptions {
 }
 
 async function startCaptureFlow(): Promise<void> {
+  if (busy || durableClearPending) return;
+  const generation = clearViewGeneration;
   lastExportFailure = null;
   const options = currentStartOptions();
   if (currentSettings.refreshBeforeStart && activeTab) {
@@ -842,13 +870,13 @@ async function startCaptureFlow(): Promise<void> {
     setFeedback('Refreshing x.com tab before starting a fresh capture…', 'info');
     try {
       const reply = await browser.runtime.sendMessage({ type: 'XFI_ARM_REFRESH_START', tabId: activeTab.id, options }) as { ok?: boolean; error?: string } | undefined;
+      if (generation !== clearViewGeneration) return;
       if (!reply?.ok) throw new Error(reply?.error || 'REFRESH_START_FAILED');
       setFeedback('Reloading x.com; capture will start automatically.', 'success');
     } catch {
-      setFeedback('Could not refresh tab to start. Try again.', 'error');
+      if (generation === clearViewGeneration) setFeedback('Could not refresh tab to start. Try again.', 'error');
     } finally {
-      busy = false;
-      await refresh();
+      if (generation === clearViewGeneration) { busy = false; await refresh(); }
     }
     return;
   }
@@ -1172,26 +1200,67 @@ el.revokeAccess.addEventListener('click', async () => {
 el.clearTrigger.addEventListener('click', () => { el.clearConfirm.hidden = false; el.clearCancel.focus(); });
 el.clearCancel.addEventListener('click', () => { el.clearConfirm.hidden = true; el.clearTrigger.focus(); });
 el.clearConfirmBtn.addEventListener('click', async () => {
+  if (clearViewPending) return;
+  clearViewPending = true;
+  clearViewGeneration += 1;
+  overview = null;
+  latestStatus = null;
+  lastExportFailure = null;
+  lastExportedSignature = null;
   busy = true;
+  el.clearCancel.disabled = true;
   el.clearConfirmBtn.disabled = true;
+  el.clearConfirmBtn.textContent = 'Clearing…';
+  el.clearConfirmFeedback.hidden = false;
+  el.clearConfirmFeedback.textContent = 'Verifying that local capture data was cleared…';
   try {
-    if (confirmedXTab && activeTab) {
-      try { await sendToTab({ type: 'XFI_DISCARD' }, activeTab.id); } catch { /* Clear background below. */ }
-    }
-    const result = await browser.runtime.sendMessage({ type: 'XFI_CLEAR_LOCAL_DATA' }) as { ok?: boolean } | undefined;
-    if (!result?.ok) throw new Error('CLEAR_FAILED');
+    const result = await browser.runtime.sendMessage({ type: 'XFI_CLEAR_LOCAL_DATA' }) as { ok?: boolean; error?: string } | undefined;
+    if (!result?.ok) throw new Error(result?.error || 'CLEAR_FAILED');
     lastExportFailure = null;
     lastExportedSignature = null;
     latestStatus = null;
     el.clearConfirm.hidden = true;
+    el.clearConfirmFeedback.hidden = true;
+    el.clearConfirmFeedback.textContent = '';
+    el.clearConfirmBtn.textContent = 'Yes, clear data';
     setFeedback('Local capture data cleared. Exported files in Downloads remain on your device.', 'success');
     setActiveTab('capture');
-  } catch {
-    setFeedback('Could not clear local data. Please retry.', 'error');
+  } catch (error) {
+    el.clearConfirmFeedback.textContent = error instanceof Error && error.message === 'COLLECTOR_CLEAR_ACK_PENDING'
+      ? 'One or more X tabs did not confirm the clear. Close or reload those tabs, then retry.'
+      : 'Could not verify that local data was cleared. Please retry.';
+    el.clearConfirmBtn.textContent = 'Retry clear';
   } finally {
+    clearViewPending = false;
+    el.clearCancel.disabled = false;
     el.clearConfirmBtn.disabled = false;
+    if (!el.clearConfirm.hidden && activeSection === 'settings') el.clearConfirmBtn.focus();
     busy = false;
     await refresh();
+  }
+});
+
+// Other open popups must also abandon pre-clear cached counts and results.
+browser.storage?.onChanged?.addListener((changes, area) => {
+  if (area !== 'local' || !(CAPTURE_CLEAR_KEY in changes)) return;
+  try {
+    const marker = parseCaptureClearState(changes[CAPTURE_CLEAR_KEY]?.newValue);
+    if (marker.epoch < observedClearEpoch || (marker.epoch === observedClearEpoch &&
+        marker.phase === 'clearing' && !durableClearPending && observedClearEpoch > 0)) return;
+    const pending = marker.phase === 'clearing';
+    if (marker.epoch === observedClearEpoch && pending === durableClearPending) return;
+    observedClearEpoch = marker.epoch;
+    durableClearPending = pending;
+  } catch { durableClearPending = true; }
+  clearViewGeneration += 1;
+  overview = null;
+  latestStatus = null;
+  lastExportFailure = null;
+  lastExportedSignature = null;
+  if (!clearViewPending) {
+    busy = false;
+    renderView();
+    void refresh();
   }
 });
 
