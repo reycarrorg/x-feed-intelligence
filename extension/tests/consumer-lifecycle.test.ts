@@ -289,6 +289,7 @@ describe('consumer collector reliability', () => {
     // Bring back visible and verify export records assisted_scroll mode.
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     document.dispatchEvent(new Event('visibilitychange'));
+    await vi.waitFor(() => expect(collector.status().state).toBe('CAPTURING'));
     const internal = collector as unknown as { ratios: WeakMap<Element, number>; process: (el: Element) => void };
     const card = feed.querySelector('article')!;
     internal.ratios.set(card, 1);

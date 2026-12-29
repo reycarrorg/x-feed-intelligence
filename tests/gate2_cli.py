@@ -3,13 +3,16 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKET = ROOT / "fixtures/synthetic/v1/dom-session.json"
@@ -59,6 +62,36 @@ class CLITests(unittest.TestCase):
             purged = self.command("purge", "--database", database, "--session", session, "--confirm-session", session, "--no-vacuum")
             self.assertEqual("PURGE_COMPLETED", purged["status"])
             self.assertTrue(backup.exists() and restored.exists(), "purge must preserve separately retained backup/restore copies")
+
+    def test_restore_digest_error_retains_output_and_reports_safe_recovery(self):
+        with patch.object(sys, "path", [str(ROOT / "src"), *sys.path]):
+            from xfi.cli import run
+            from xfi.store import Store
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            backup, output = root / "backup.sqlite", root / "DO-NOT-ECHO-CANARY.sqlite"
+            with Store(root / "original.sqlite") as original:
+                original.backup(backup, "2030-01-02")
+            before = backup.read_bytes()
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch("xfi.store._sha256", side_effect=OSError("DO-NOT-ECHO-CANARY")), \
+                    redirect_stdout(stdout), redirect_stderr(stderr):
+                code = run(["restore", str(backup), "--output", str(output)])
+            self.assertEqual(2, code)
+            self.assertEqual("", stdout.getvalue())
+            self.assertNotIn("DO-NOT-ECHO-CANARY", stderr.getvalue())
+            result = json.loads(stderr.getvalue())
+            self.assertEqual("ERROR", result["status"])
+            self.assertEqual("RESTORE_DIGEST_FAILED_OUTPUT_RETAINED", result["code"])
+            self.assertIn("before using it", result["message"])
+            self.assertIn("new output name", result["message"])
+            self.assertNotIn("sha256", result)
+            self.assertTrue(output.is_file())
+            self.assertEqual(before, backup.read_bytes())
+            with Store(output) as isolated:
+                self.assertEqual("ok", isolated.connection.execute("PRAGMA integrity_check").fetchone()[0])
+            self.assertEqual("RESTORE_DESTINATION_EXISTS", self.command("restore", backup, "--output", output, expected=2)["code"])
 
     def test_cli_rejections_do_not_echo_path_or_canary(self):
         with tempfile.TemporaryDirectory() as temporary:

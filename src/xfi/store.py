@@ -190,8 +190,10 @@ class Store:
             else:
                 self.connection.execute("INSERT INTO canonical_posts VALUES (?,?)", (local_id, record))
         stale = sorted(set(previous) - set(current))
-        if stale:
-            self.connection.execute("DELETE FROM canonical_posts WHERE local_post_id IN (%s)" % ",".join("?" for _ in stale), stale)
+        # A single bound ID per execution keeps large purges within SQLite's limit.
+        self.connection.executemany(
+            "DELETE FROM canonical_posts WHERE local_post_id=?", ((local_id,) for local_id in stale)
+        )
         self.connection.executemany("INSERT INTO post_observations VALUES (?,?)", [
             (post["local_post_id"], observation_id)
             for post in posts for observation_id in post["observation_ids"]
@@ -342,7 +344,15 @@ class Store:
             except (OSError, ValueError):
                 temp_ok = False
         remaining = self.connection.execute("SELECT COUNT(*) FROM sessions WHERE session_id=?", (session_id,)).fetchone()[0]
-        orphan_obs = 0 if not child_ids else self.connection.execute("SELECT COUNT(*) FROM observations WHERE observation_id IN (%s)" % ",".join("?" for _ in child_ids), child_ids).fetchone()[0]
+        # Limit verification batches for smaller SQLite parameter budgets.
+        read_limit = getattr(self.connection, "getlimit", None)
+        batch_size = min(500, read_limit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)) if read_limit else 500
+        orphan_obs = 0
+        for start in range(0, len(child_ids), batch_size):
+            ids = child_ids[start:start + batch_size]
+            orphan_obs += self.connection.execute(
+                "SELECT COUNT(*) FROM observations WHERE observation_id IN (%s)" % ",".join("?" for _ in ids), ids
+            ).fetchone()[0]
         status = "PURGE_COMPLETED" if checkpoint_ok and temp_ok and remaining == 0 and orphan_obs == 0 and vacuum_status != "VACUUM_NOT_RUN" else "PURGE_INCOMPLETE"
         return {"status": status, "checkpoint": checkpoint_status, "vacuum": vacuum_status, "remaining_sessions": remaining, "remaining_observations": orphan_obs, "temp_cleanup": "COMPLETED" if temp_ok else "FAILED", "message": "local purge completed under configured SQLite controls" if status == "PURGE_COMPLETED" else "local purge incomplete; close readers, verify free space, and retry explicitly"}
 
@@ -421,8 +431,10 @@ class Store:
                         raise StoreError("RESTORE_VALIDATION_FAILED")
                 if source.execute("PRAGMA foreign_key_check").fetchone() is not None:
                     raise StoreError("RESTORE_VALIDATION_FAILED")
-                checksum = source.execute("SELECT value FROM meta WHERE key='migration_checksum'").fetchone()
-                if checksum is None or checksum[0] != MIGRATION_CHECKSUM:
+                metadata = dict(source.execute(
+                    "SELECT key,value FROM meta WHERE key IN ('migration_checksum','schema_version')"
+                ))
+                if metadata != {"migration_checksum": MIGRATION_CHECKSUM, "schema_version": str(version)}:
                     raise StoreError("RESTORE_VALIDATION_FAILED")
                 # Another restore may have claimed this name while we were validating.
                 try:
@@ -439,4 +451,9 @@ class Store:
                     raise StoreError("RESTORE_COPY_FAILED") from None
         except sqlite3.Error:
             raise StoreError("RESTORE_VALIDATION_FAILED") from None
-        return {"status": "RESTORED_ISOLATED_COPY", "sha256": _sha256(destination)}
+        try:
+            value = _sha256(destination)
+        except OSError:
+            # The isolated copy finished; retain it without claiming verification.
+            raise StoreError("RESTORE_DIGEST_FAILED_OUTPUT_RETAINED") from None
+        return {"status": "RESTORED_ISOLATED_COPY", "sha256": value}

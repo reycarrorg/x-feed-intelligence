@@ -382,6 +382,8 @@ class StoreTests(unittest.TestCase):
         cases = (
             "UPDATE meta SET value='old' WHERE key='migration_checksum'",
             "DELETE FROM meta WHERE key='migration_checksum'",
+            "UPDATE meta SET value='2' WHERE key='schema_version'",
+            "DELETE FROM meta WHERE key='schema_version'",
             "DROP TABLE meta",
             "DROP TABLE observations",
             "ALTER TABLE observations RENAME COLUMN observation_id TO missing_id",
@@ -390,7 +392,7 @@ class StoreTests(unittest.TestCase):
         for index, statement in enumerate(cases):
             with self.subTest(statement=statement):
                 backup = self.root / f"unusable-{index}.sqlite"
-                destination = self.root / "restore.sqlite"
+                destination = self.root / f"restore-{index}.sqlite"
                 if statement is None:
                     backup.write_bytes(b"synthetic non-database input")
                 else:
@@ -525,6 +527,36 @@ class StoreTests(unittest.TestCase):
             self.assertFalse(derived.exists())
             self.assertEqual(0, store.connection.execute("SELECT COUNT(*) FROM observations").fetchone()[0])
             self.assertEqual(0, store.connection.execute("SELECT COUNT(*) FROM canonical_posts").fetchone()[0])
+
+    @unittest.skipUnless(hasattr(sqlite3.Connection, "setlimit"), "SQLite runtime limit unavailable")
+    def test_rebuild_removes_large_stale_canonical_set_in_callers_transaction(self):
+        selected = rekey_session(self.envelope, "synthetic-large")
+        sample = selected["observations"][0]
+        selected["observations"] = [
+            dict(
+                sample,
+                observation_id=f"synthetic-large-obs-{i}",
+                appearance_index=i,
+                platform_post_id=f"synthetic-large-post-{i}",
+                canonical_permalink=f"https://x.com/example_alpha/status/synthetic-large-post-{i}",
+                provenance=[dict(sample["provenance"][0], provenance_id=f"synthetic-large-prov-{i}")],
+            )
+            for i in range(1000)
+        ]
+        selected["content_digest"] = digest(selected)
+        with Store(self.db) as store:
+            unrelated = store.import_envelope(self.envelope)
+            self.assertEqual(1000, store.import_envelope(selected).canonical_count)
+            expected = store.list_posts(unrelated.session_id)
+            conn = store.connection
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+            with conn:
+                conn.execute("DELETE FROM sessions WHERE session_id=?", ("synthetic-large",))
+                store._rebuild_canonical_index()
+                self.assertTrue(conn.in_transaction)
+            self.assertEqual(expected, store.list_posts(unrelated.session_id))
+            self.assertEqual(unrelated.canonical_count, conn.execute("SELECT COUNT(*) FROM canonical_posts").fetchone()[0])
+            self.assertEqual([], conn.execute("PRAGMA foreign_key_check").fetchall())
 
     def test_purge_insufficient_space_is_honest(self):
         with Store(self.db) as store:

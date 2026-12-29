@@ -141,7 +141,13 @@ def run(arguments: list[str] | None = None) -> int:
         return 0
     except (XFIError, OSError, ValueError, KeyError, TypeError) as error:
         code = getattr(error, "code", "INVALID_LOCAL_INPUT")
-        print(json.dumps({"status": "ERROR", "code": code}, sort_keys=True), file=sys.stderr)
+        result = {"status": "ERROR", "code": code}
+        if code == "RESTORE_DIGEST_FAILED_OUTPUT_RETAINED":
+            result["message"] = (
+                "The output copy was retained, but its checksum could not be read. "
+                "Verify the copy before using it, or choose a new output name to restore again."
+            )
+        print(json.dumps(result, sort_keys=True), file=sys.stderr)
         return 2
 
 

@@ -20,7 +20,7 @@ const bus = vi.hoisted(() => ({
   blobs: new Map<string, Blob>(),
   nextDlId: 1,
   lastExportedJson: '' as string,
-  collectorHandler: null as null | ((cmd: unknown) => Promise<unknown>),
+  collectorHandler: null as null | ((cmd: unknown, tabId: number) => Promise<unknown>),
 }));
 
 vi.mock('wxt/browser', () => ({
@@ -49,7 +49,12 @@ vi.mock('wxt/browser', () => ({
       reload: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
-      sendMessage: vi.fn(async (_tabId: number, cmd: unknown) => bus.collectorHandler!(cmd)),
+      sendMessage: vi.fn(async (tabId: number, cmd: unknown) => {
+        const control = cmd as { type: string; clearEpoch?: number };
+        // This fixture has no real tabs; the two-context VM regression exercises real scrub logic.
+        if (control.type === 'XFI_INVALIDATE_CAPTURE') return { ok: true, clearEpoch: control.clearEpoch };
+        return bus.collectorHandler!(cmd, tabId);
+      }),
       onRemoved: { addListener: vi.fn() },
     },
     permissions: {
@@ -132,6 +137,7 @@ beforeEach(() => {
   bus.blobs.clear();
   bus.nextDlId = 1;
   bus.lastExportedJson = '';
+  bus.collectorHandler = null;
   bus.localData.set('xfi_settings_v1', { autoScrollOnStart: true, scrollRate: 360, exportSubfolder: 'XFI', showPageBadge: true, onboardingDone: true });
   bus.localData.set('xfi_owned_exports_v1', { nextSequence: 1, items: [] });
 
@@ -186,9 +192,82 @@ describe('end-to-end popup -> background -> collector -> verified export', () =>
     release();
     expect(await first).toMatchObject({ ok: true });
     expect(await clearing).toEqual({ ok: true });
-    expect(await late).toMatchObject({ ok: false, error: 'SESSION_OWNER_CHANGED' });
+    expect(await late).toMatchObject({ ok: false, error: 'CAPTURE_EPOCH_CHANGED' });
     expect(bus.sessionData.size).toBe(0);
     expect(await send({ type: 'XFI_GET_OVERVIEW' }, popup)).toMatchObject({ recovery: null });
+  });
+
+  it('does not ask either still-loaded tab to export its cleared packet', async () => {
+    await import('../entrypoints/background');
+    const { browser } = await import('wxt/browser');
+    const send = bus.bgListener!;
+    const senders = [sender, { ...sender, tab: { id: 12 } }];
+    for (const tabSender of senders) {
+      const sessionId = `session-${tabSender.tab.id}`;
+      await send({ type: 'XFI_SESSION_READ', ...owner }, tabSender);
+      expect(await send({ ...write, snapshot: { ...snapshot, sessionId } }, tabSender)).toMatchObject({ ok: true });
+    }
+    // Model two documents still holding valid old packets after storage is purged.
+    bus.collectorHandler = async (message, tabId) => {
+      const sessionId = `session-${tabId}`;
+      const json = JSON.stringify({ fixture: sessionId });
+      if ((message as { type: string }).type === 'XFI_EXPORT_CHUNK') return { ok: true, chunk: json };
+      return {
+        ok: true,
+        status: { state: 'STOPPED', observationCount: 1 },
+        export: { id: `packet-${tabId}`, sessionId, chunkCount: 1, totalBytes: new TextEncoder().encode(json).length },
+      };
+    };
+    expect(await send({ type: 'XFI_CLEAR_LOCAL_DATA' }, popup)).toEqual({ ok: true });
+    for (const tabSender of senders) {
+      expect(await send({ type: 'XFI_SAVE_EXPORT', tabId: tabSender.tab.id, clearEpoch: 1 }, popup))
+        .toMatchObject({ ok: false, error: 'NOTHING_TO_EXPORT' });
+    }
+    expect(vi.mocked(browser.tabs.sendMessage).mock.calls.map(([tabId, command]) => [tabId, (command as { type: string }).type]))
+      .toEqual([[7, 'XFI_INVALIDATE_CAPTURE'], [12, 'XFI_INVALIDATE_CAPTURE']]);
+    expect(browser.downloads.download).not.toHaveBeenCalled();
+  });
+
+  it('rechecks Clear inside the export ledger immediately before dispatch', async () => {
+    await import('../entrypoints/background');
+    const { browser } = await import('wxt/browser');
+    const send = bus.bgListener!;
+    await send({ type: 'XFI_SESSION_READ', ...owner }, sender);
+    expect(await send(write, sender)).toMatchObject({ ok: true });
+    const json = JSON.stringify({ fixture: snapshot.sessionId });
+    bus.collectorHandler = async (message) => {
+      if ((message as { type: string }).type === 'XFI_EXPORT_CHUNK') return { ok: true, chunk: json };
+      return {
+        ok: true,
+        status: { state: 'STOPPED', observationCount: 1 },
+        export: { id: 'inflight', sessionId: snapshot.sessionId, chunkCount: 1, totalBytes: new TextEncoder().encode(json).length },
+      };
+    };
+    let ledgerWaiting = false;
+    let resumeLedger!: () => void;
+    const gate = new Promise<void>((resolve) => { resumeLedger = resolve; });
+    const storageGet = vi.mocked(browser.storage.local.get);
+    const original = storageGet.getMockImplementation()!;
+    storageGet.mockImplementation(async (...args) => {
+      const keys: unknown = args[0];
+      if (Array.isArray(keys) && keys.includes('xfi_settings_v1')) {
+        ledgerWaiting = true;
+        await gate;
+      }
+      return original(...args);
+    });
+    try {
+      const saving = send({ type: 'XFI_SAVE_EXPORT', tabId: 7 }, popup);
+      await vi.waitFor(() => expect(ledgerWaiting).toBe(true));
+      expect(await send({ type: 'XFI_CLEAR_LOCAL_DATA' }, popup)).toEqual({ ok: true });
+      resumeLedger();
+      expect(await saving).toMatchObject({ ok: false, error: 'CAPTURE_CLEAR_PENDING' });
+      expect(browser.downloads.download).not.toHaveBeenCalled();
+      expect(URL.revokeObjectURL).toHaveBeenCalledOnce();
+    } finally {
+      resumeLedger();
+      storageGet.mockImplementation(original);
+    }
   });
 
   it('keeps a failed restart backup visible on refresh without blocking export', async () => {

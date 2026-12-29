@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({ sendMessage: vi.fn(), addListener: vi.fn() }));
 
-vi.mock('wxt/browser', () => ({ browser: { runtime: { id: 'test-extension', sendMessage: mocks.sendMessage, onMessage: { addListener: mocks.addListener } } } }));
+vi.mock('wxt/browser', () => ({ browser: { storage: { local: { get: vi.fn(async () => ({})) } }, runtime: { id: 'test-extension', sendMessage: mocks.sendMessage, onMessage: { addListener: mocks.addListener } } } }));
 vi.mock('../lib/parser', () => ({
   SELECTORS: { post: 'article' }, viewportVisibilityRatio: () => 1, cardAreaVisibilityRatio: () => 1,
   parseCard: () => ({ platformPostId: '42', canonicalPermalink: 'https://x.com/example/status/42', handle: 'example', displayName: 'Example', displayedTimestamp: 'now', visibleText: 'same visible post', promotion: 'organic', promotionEvidence: 'none', media: [], quote: null, outboundLinks: [], uncertaintyCodes: [], preview: { grade: 'B', reasons: [] } }),

@@ -1,8 +1,10 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({ sendMessage: vi.fn() }));
-vi.mock('wxt/browser', () => ({ browser: { runtime: { id: 'test-extension', sendMessage: mocks.sendMessage,
-  onMessage: { addListener: vi.fn() } } } }));
+vi.mock('wxt/browser', () => ({ browser: {
+  runtime: { id: 'test-extension', sendMessage: mocks.sendMessage, onMessage: { addListener: vi.fn() } },
+  storage: { local: { get: vi.fn(async () => ({})) } },
+} }));
 
 beforeEach(() => {
   vi.resetModules();
@@ -25,6 +27,7 @@ it('does not report Start or Stop as committed until each storage acknowledgment
   await collector.ready();
 
   const starting = collector.start();
+  await vi.waitFor(() => expect(releases).toHaveLength(1));
   expect(collector.status()).toMatchObject({ state: 'ARMED', pendingState: 'CAPTURING', observationCount: 0 });
   let startReturned = false;
   void starting.then(() => { startReturned = true; });
