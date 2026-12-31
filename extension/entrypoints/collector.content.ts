@@ -569,6 +569,7 @@ export class LiveCollector {
       pendingObservationCount,
       pendingChanges: !this.blockedConfirmed && this.revision > (committed?.revision || this.clearedRevision),
       pendingPersistenceFailure: this.state === 'ERROR' && this.stopCode === 'RETENTION_FAILURE' && !this.blockedConfirmed,
+      snapshotRevision: committed?.revision,
       observationCount: committed?.observations.length || 0,
       totalObservationCount: (committed?.completedCount || 0) + (committed?.observations.length || 0),
       repeatSightingCount: (committed?.completedRepeatSightingCount || 0) + (committed?.repeatSightingCount || 0),
@@ -934,6 +935,7 @@ export class LiveCollector {
     if (!committed?.sessionId || !committed.startedAt || committed.observations.length === 0) {
       return this.response(false, 'NOTHING_TO_EXPORT');
     }
+    const status = this.status();
     const { json, totalBytes } = await buildV2Envelope(committed);
     if (epoch !== this.captureEpoch || this.captureBlocked() || this.needsEmptyClaim)
       return this.response(false, 'CAPTURE_EPOCH_CHANGED');
@@ -950,7 +952,11 @@ export class LiveCollector {
     }
     const id = randomId('export');
     this.exportSnapshot = { id, sessionId: committed.sessionId, json, chunks };
-    return { ...this.response(true), export: { id, sessionId: committed.sessionId, chunkCount: chunks.length, totalBytes } };
+    return {
+      ok: true,
+      status,
+      export: { id, sessionId: committed.sessionId, revision: committed.revision, chunkCount: chunks.length, totalBytes },
+    };
   }
 
   exportChunk(id: string, index: number): CollectorResponse {

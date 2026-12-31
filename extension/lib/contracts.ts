@@ -69,6 +69,7 @@ export interface CollectorStatus {
   pendingObservationCount: number;
   pendingChanges: boolean;
   pendingPersistenceFailure: boolean;
+  snapshotRevision?: number;
   observationCount: number;
   totalObservationCount: number;
   repeatSightingCount: number;
@@ -162,6 +163,8 @@ export interface VerifiedExportRecord {
   observationCount: number;
   partNumber: number;
   completedAt: string;
+  downloadId?: number;
+  snapshotRevision?: number;
 }
 
 export interface RecoverySummary {
@@ -206,6 +209,7 @@ export interface SaveExportReply {
   observationCount?: number;
   verifiedAt?: string;
   alreadyExported?: boolean;
+  snapshotRevision?: number;
   retryable?: boolean;
   error?: string;
 }
@@ -229,7 +233,7 @@ export type CollectorCommand = (
 export interface CollectorResponse {
   ok: boolean;
   status: CollectorStatus;
-  export?: { id: string; sessionId: string; chunkCount: number; totalBytes: number };
+  export?: { id: string; sessionId: string; revision?: number; chunkCount: number; totalBytes: number };
   chunk?: string;
   error?: string;
 }

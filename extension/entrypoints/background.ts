@@ -7,7 +7,10 @@ import {
   type ScheduleState, type StartOptions, type VerifiedExportRecord,
 } from '../lib/contracts';
 import { buildV2Envelope, countReviewFlagged } from '../lib/envelope';
-import { exportBasename, getExportCount, reconcileOwnedExports, startOwnedExport } from '../lib/export-retention';
+import {
+  clearOwnedExportRetryKeys, exportBasename, findUnverifiedOwnedExport, getExportCount,
+  reconcileOwnedExports, startOwnedExport, type OwnedDownload,
+} from '../lib/export-retention';
 import { registerMessageHandler } from '../lib/message-handler';
 import { getSettings, saveSettings, validScheduleTime } from '../lib/settings';
 
@@ -270,11 +273,12 @@ function assertExportCurrent(generation: number): void {
   if (clearPending || generation !== exportGeneration) throw new Error('CAPTURE_CLEAR_PENDING');
 }
 
-async function checkExportAllowed(generation: number): Promise<void> {
+async function checkExportAllowed(generation: number): Promise<number> {
   assertExportCurrent(generation);
   const state = await loadClearState();
   if (state.phase !== 'ready') throw new Error('CAPTURE_CLEAR_PENDING');
   assertExportCurrent(generation);
+  return state.epoch;
 }
 
 function sessionOwner(value: unknown): SessionOwner | null {
@@ -334,15 +338,15 @@ async function collector(tabId: number, command: CollectorCommand): Promise<Coll
   return await browser.tabs.sendMessage(tabId, command) as CollectorResponse;
 }
 
-function releaseOwnedUrl(id: number): void {
-  const url = ownedUrls.get(id);
+function releaseOwnedUrl(id: number, recoveredUrl?: string): void {
+  const url = ownedUrls.get(id) ?? recoveredUrl;
   if (!url) return;
   ownedUrls.delete(id);
-  if (typeof window === 'undefined') void offscreen({ type: 'XFI_BLOB_RELEASE_URL', url });
+  if (typeof window === 'undefined') void offscreen({ type: 'XFI_BLOB_RELEASE_URL', url }).catch(() => undefined);
   else URL.revokeObjectURL(url);
 }
 
-async function waitForDownload(id: number, timeoutMs = 60_000): Promise<string> {
+async function waitForDownload(id: number, url: string, timeoutMs = 60_000): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   let notifiedState: string | null = null;
   const listener = new Promise<string>((resolve) => {
@@ -355,16 +359,13 @@ async function waitForDownload(id: number, timeoutMs = 60_000): Promise<string> 
     while (Date.now() < deadline) {
       if (notifiedState === 'interrupted') throw new Error('DOWNLOAD_INTERRUPTED');
       const [item] = await browser.downloads.search({ id });
+      if (item && (item.id !== id || item.url !== url)) throw new Error('DOWNLOAD_NOT_VERIFIED');
       if (item?.state === 'complete' && item.filename) return item.filename;
       if (item?.state === 'interrupted') throw new Error('DOWNLOAD_INTERRUPTED');
-      await Promise.race([
-        listener,
-        new Promise((resolve) => setTimeout(resolve, 250)),
-      ]);
-      if (notifiedState === 'complete') {
-        const [confirmed] = await browser.downloads.search({ id });
-        if (confirmed?.state === 'complete' && confirmed.filename) return confirmed.filename;
-      }
+      const delay = new Promise((resolve) => setTimeout(resolve, 250));
+      // A completion event can arrive before search exposes the filename.
+      // Poll at the normal interval once that one-shot event has fired.
+      await (notifiedState ? delay : Promise.race([listener, delay]));
     }
     throw new Error('DOWNLOAD_NOT_VERIFIED');
   } finally {
@@ -399,6 +400,40 @@ function exportSignature(sessionId: string, observationCount: number, state: str
   return `${sessionId}:${observationCount}:${state}`;
 }
 
+function exportRetryKey(epoch: number, sessionId: string, revision: number | undefined, continuousPart = false): string | undefined {
+  return revision === undefined ? undefined : JSON.stringify([epoch, sessionId, revision, continuousPart]);
+}
+
+function verifiedForRevision(record: VerifiedExportRecord | undefined, revision: number | undefined): boolean {
+  return !!record && (record.snapshotRevision === undefined || revision === undefined || record.snapshotRevision === revision);
+}
+
+type SavedDownload = { id: number; sequence: number; filename: string; verifiedAt: string };
+
+async function verifyOwnedDownload(started: OwnedDownload): Promise<SavedDownload> {
+  ownedUrls.set(started.id, started.url);
+  try {
+    const completedPath = await waitForDownload(started.id, started.url);
+    releaseOwnedUrl(started.id);
+    await reconcileOwnedExports().catch(() => undefined);
+    return {
+      id: started.id,
+      sequence: started.sequence,
+      filename: exportBasename(completedPath),
+      verifiedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    if (error instanceof Error && error.message === 'DOWNLOAD_INTERRUPTED') releaseOwnedUrl(started.id);
+    throw error;
+  }
+}
+
+async function findPreviousDownload(generation: number, key?: string, verifiedId?: number): Promise<OwnedDownload | null> {
+  const previous = key ? await findUnverifiedOwnedExport(key, verifiedId) : null;
+  assertExportCurrent(generation);
+  return previous;
+}
+
 async function saveChunksToDownload(
   generation: number,
   chunkCount: number,
@@ -406,7 +441,8 @@ async function saveChunksToDownload(
   readChunk: (index: number) => Promise<string>,
   continuousPart: boolean,
   sourceSlug = 'capture',
-): Promise<{ id: number; sequence: number; filename: string; verifiedAt: string }> {
+  retryKey?: string,
+): Promise<SavedDownload> {
   assertExportCurrent(generation);
   if (!Number.isSafeInteger(totalBytes) || totalBytes < 1 || totalBytes + 1 > LIMITS.maxPacketBytes || chunkCount < 1 || chunkCount > 128) {
     throw new Error('EXPORT_SIZE_MISMATCH');
@@ -446,25 +482,9 @@ async function saveChunksToDownload(
     } else {
       url = URL.createObjectURL(new Blob([...parts, '\n'], { type: 'application/json' }));
     }
-    const started = await startOwnedExport(url, continuousPart, sourceSlug, () => assertExportCurrent(generation));
-    ownedUrls.set(started.id, url);
+    const started = await startOwnedExport(url, continuousPart, sourceSlug, () => assertExportCurrent(generation), retryKey);
     downloadStarted = true;
-    try {
-      const completedPath = await waitForDownload(started.id);
-      releaseOwnedUrl(started.id);
-      await reconcileOwnedExports();
-      return {
-        id: started.id,
-        sequence: started.sequence,
-        filename: exportBasename(completedPath),
-        verifiedAt: new Date().toISOString(),
-      };
-    } catch (error) {
-      if (error instanceof Error && error.message === 'DOWNLOAD_INTERRUPTED') {
-        releaseOwnedUrl(started.id);
-      }
-      throw error;
-    }
+    return await verifyOwnedDownload(started);
   } finally {
     if (!downloadStarted) {
       if (useOffscreen) void offscreen({ type: 'XFI_BLOB_RELEASE', runId }).catch(() => undefined);
@@ -482,7 +502,7 @@ async function saveFromTab(
 ): Promise<SaveExportReply> {
   let exportId: string | null = null;
   try {
-    await checkExportAllowed(generation);
+    const epoch = await checkExportAllowed(generation);
     const key = sessionKey(tabId);
     const items = await browser.storage.session.get([key, ownerKey(tabId)]);
     assertExportCurrent(generation);
@@ -496,7 +516,7 @@ async function saveFromTab(
     if (!response.ok || !response.export) {
       return { ok: false, error: response.error || 'EXPORT_FAILED', retryable: response.error !== 'NOTHING_TO_EXPORT' };
     }
-    const { id, sessionId, chunkCount, totalBytes } = response.export;
+    const { id, sessionId, revision, chunkCount, totalBytes } = response.export;
     if (expectedSessionId && expectedSessionId !== sessionId) throw new Error('STALE_ROLLOVER');
     if (sessionId !== snapshot.sessionId) throw new Error('STALE_EXPORT_SESSION');
     const observationCount = response.status?.observationCount || 0;
@@ -505,25 +525,15 @@ async function saveFromTab(
     const sourceSlug = response.status?.sourceSlug || 'capture';
     const sigKey = exportSignature(sessionId, observationCount, state);
 
-    // Prevent accidental duplicate files when retrying or double-clicking a
-    // frozen session that already finished downloading cleanly.
-    if (!continuousPart && !forceCopy && ['STOPPED', 'LIMIT_REACHED', 'ERROR'].includes(state)) {
-      const existing = (await getVerifiedExportsMap())[sigKey];
-      assertExportCurrent(generation);
-      if (existing) {
-        return {
-          ok: true,
-          alreadyExported: true,
-          sessionId: existing.sessionId,
-          filename: existing.filename,
-          sequence: existing.sequence,
-          observationCount: existing.observationCount,
-          verifiedAt: existing.completedAt,
-        };
-      }
+    const retryKey = exportRetryKey(epoch, sessionId, revision, continuousPart);
+    const existing = (await getVerifiedExportsMap())[sigKey];
+    const previous = await findPreviousDownload(generation, retryKey, existing?.downloadId);
+    if (!previous && existing && verifiedForRevision(existing, revision) && !continuousPart && !forceCopy
+      && ['STOPPED', 'LIMIT_REACHED', 'ERROR'].includes(state)) {
+      return replyForVerifiedExport(existing);
     }
 
-    const saved = await saveChunksToDownload(
+    const saved = previous ? await verifyOwnedDownload(previous) : await saveChunksToDownload(
       generation,
       chunkCount,
       totalBytes,
@@ -534,6 +544,7 @@ async function saveFromTab(
       },
       continuousPart,
       sourceSlug,
+      retryKey,
     );
 
     assertExportCurrent(generation);
@@ -550,14 +561,18 @@ async function saveFromTab(
       observationCount,
       partNumber,
       completedAt: saved.verifiedAt,
+      downloadId: saved.id,
+      snapshotRevision: revision,
     });
 
     return {
       ok: true,
+      ...(previous ? { alreadyExported: true } : {}),
       sessionId,
       filename: saved.filename,
       sequence: saved.sequence,
       observationCount,
+      snapshotRevision: revision,
       verifiedAt: saved.verifiedAt,
     };
   } catch (error) {
@@ -570,9 +585,22 @@ async function saveFromTab(
   }
 }
 
+function replyForVerifiedExport(existing: VerifiedExportRecord): SaveExportReply {
+  return {
+    ok: true,
+    alreadyExported: true,
+    sessionId: existing.sessionId,
+    filename: existing.filename,
+    sequence: existing.sequence,
+    observationCount: existing.observationCount,
+    snapshotRevision: existing.snapshotRevision,
+    verifiedAt: existing.completedAt,
+  };
+}
+
 async function saveFromRecovery(generation: number, forceCopy = false): Promise<SaveExportReply> {
   try {
-    await checkExportAllowed(generation);
+    const epoch = await checkExportAllowed(generation);
     const raw = (await browser.storage.local.get(RECOVERY_KEY))[RECOVERY_KEY] as StoredRecovery | undefined;
     assertExportCurrent(generation);
     const snapshot = raw?.snapshot;
@@ -581,40 +609,14 @@ async function saveFromRecovery(generation: number, forceCopy = false): Promise<
     }
     const observationCount = snapshot.observations.length;
     const sigKey = exportSignature(snapshot.sessionId, observationCount, snapshot.state);
-    if (!forceCopy && ['STOPPED', 'LIMIT_REACHED', 'ERROR'].includes(snapshot.state)) {
-      const existing = (await getVerifiedExportsMap())[sigKey];
-      assertExportCurrent(generation);
-      if (existing) {
-        return {
-          ok: true,
-          alreadyExported: true,
-          sessionId: existing.sessionId,
-          filename: existing.filename,
-          sequence: existing.sequence,
-          observationCount: existing.observationCount,
-          verifiedAt: existing.completedAt,
-        };
-      }
+    const retryKey = exportRetryKey(epoch, snapshot.sessionId, snapshot.revision);
+    const existing = (await getVerifiedExportsMap())[sigKey];
+    const previous = await findPreviousDownload(generation, retryKey, existing?.downloadId);
+    if (!previous && existing && verifiedForRevision(existing, snapshot.revision) && !forceCopy
+      && ['STOPPED', 'LIMIT_REACHED', 'ERROR'].includes(snapshot.state)) {
+      return replyForVerifiedExport(existing);
     }
-    const { json, totalBytes } = await buildV2Envelope(snapshot);
-    const chunks: Array<[number, number]> = [];
-    for (let start = 0; start < json.length;) {
-      let end = Math.min(start + 262_144, json.length);
-      if (end < json.length && /[\uD800-\uDBFF]/.test(json.charAt(end - 1))) end -= 1;
-      chunks.push([start, end]);
-      start = end;
-    }
-    const saved = await saveChunksToDownload(
-      generation,
-      chunks.length,
-      totalBytes,
-      async (index) => {
-        const [start, end] = chunks[index]!;
-        return json.slice(start, end);
-      },
-      false,
-      snapshot.sourceSlug || 'capture',
-    );
+    const saved = previous ? await verifyOwnedDownload(previous) : await saveRecoveredSnapshot(generation, snapshot, retryKey);
     await recordVerifiedExport(generation, sigKey, {
       sessionId: snapshot.sessionId,
       filename: saved.filename,
@@ -623,19 +625,46 @@ async function saveFromRecovery(generation: number, forceCopy = false): Promise<
       observationCount,
       partNumber: snapshot.partNumber || 1,
       completedAt: saved.verifiedAt,
+      downloadId: saved.id,
+      snapshotRevision: snapshot.revision,
     });
     return {
       ok: true,
+      ...(previous ? { alreadyExported: true } : {}),
       sessionId: snapshot.sessionId,
       filename: saved.filename,
       sequence: saved.sequence,
       observationCount,
+      snapshotRevision: snapshot.revision,
       verifiedAt: saved.verifiedAt,
     };
   } catch (error) {
     const code = error instanceof Error ? error.message : 'EXPORT_FAILED';
     return { ok: false, error: code, retryable: code !== 'NO_SAVED_SESSION' };
   }
+}
+
+async function saveRecoveredSnapshot(generation: number, snapshot: CollectorSessionSnapshot, retryKey?: string): Promise<SavedDownload> {
+  const { json, totalBytes } = await buildV2Envelope(snapshot);
+  const chunks: Array<[number, number]> = [];
+  for (let start = 0; start < json.length;) {
+    let end = Math.min(start + 262_144, json.length);
+    if (end < json.length && /[\uD800-\uDBFF]/.test(json.charAt(end - 1))) end -= 1;
+    chunks.push([start, end]);
+    start = end;
+  }
+  return saveChunksToDownload(
+    generation,
+    chunks.length,
+    totalBytes,
+    async (index) => {
+      const [start, end] = chunks[index]!;
+      return json.slice(start, end);
+    },
+    false,
+    snapshot.sourceSlug || 'capture',
+    retryKey,
+  );
 }
 
 async function getOverview(): Promise<BackgroundOverview> {
@@ -668,7 +697,7 @@ async function getOverview(): Promise<BackgroundOverview> {
       hardStopCode: snapshot.stopCode || null,
       tabId: rawRecovery?.tabId ?? null,
       localBackupFailed: rawRecovery?.localBackupFailed === true,
-      exportVerified: verifiedMap[sigKey] || null,
+      exportVerified: verifiedForRevision(verifiedMap[sigKey], snapshot.revision) ? verifiedMap[sigKey]! : null,
     };
   }
   const meta = localData[STORAGE_META_KEY] as StorageMeta | undefined;
@@ -742,6 +771,7 @@ function clearLocalData(): Promise<{ ok: boolean; error?: string }> {
         } catch { /* Without affirmative evidence of closure keep the tab unresolved. */ }
       }
       await browser.storage.local.remove(localKeys);
+      await clearOwnedExportRetryKeys();
       for (const id of possible) await clearDurationAlarms(id);
       if (sessionKeys.length > 0) await browser.storage.session.remove(sessionKeys);
       const localLeft = await browser.storage.local.get(localKeys);
@@ -1137,7 +1167,7 @@ export default defineBackground(() => {
       if (waiter) waiter(state);
       else releaseOwnedUrl(delta.id);
     }
-    void reconcileOwnedExports();
+    void reconcileOwnedExports(({ id, url }) => releaseOwnedUrl(id, url)).catch(() => undefined);
   });
 
   browser.tabs.onRemoved?.addListener((tabId) => {
@@ -1146,5 +1176,5 @@ export default defineBackground(() => {
   });
 
   void syncDailyAlarm();
-  void reconcileOwnedExports();
+  void reconcileOwnedExports(({ id, url }) => releaseOwnedUrl(id, url)).catch(() => undefined);
 });

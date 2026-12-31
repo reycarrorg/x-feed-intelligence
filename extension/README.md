@@ -16,6 +16,8 @@ Exports use local date and **hour/minute only**, source tag, and a sequence numb
 
 See [docs/CHATGPT_INTEGRATION.md](../docs/CHATGPT_INTEGRATION.md) for the full `xfi_recommendations_v1` template, ChatGPT prompt, and the offline command for turning a validated export into a report and a review queue.
 
+If export confirmation is interrupted, select **Retry export**. XFI checks the browser's tracked download for the same saved capture and shows its original filename if it finished. An interrupted download can be saved again. **Clear local data** removes captures and their retry links. JSON files in Downloads stay on disk until you remove them.
+
 ## Load in Chromium (Brave, Chrome, Edge)
 
 1. Open `brave://extensions` (or `chrome://extensions`).

@@ -10,6 +10,7 @@ const { readFileSync } = require('node:fs');
 const { gunzipSync } = require('node:zlib');
 const keys = [
   'extension/entrypoints/background.ts','extension/entrypoints/collector.content.ts',
+  'extension/entrypoints/offscreen/main.ts',
   'extension/lib/contracts.ts','extension/lib/export-retention.ts','extension/lib/feeds.ts',
   'extension/lib/settings.ts','extension/lib/message-handler.ts','extension/lib/envelope.ts',
   'extension/lib/paced-scroll.ts','extension/lib/parser.ts','extension/lib/classifier.ts','extension/lib/status-copy.ts',
@@ -19,16 +20,24 @@ const sources = process.argv.includes('--stdin')
   : Object.fromEntries(keys.map((k) => [k,readFileSync(resolve(__dirname,'../..',k),'utf8')]));
 const compiled=Object.fromEntries(Object.entries(sources).map(([p,s]) => [p,stripTypeScriptTypes(s,{mode:'transform'})]));
 const MARKER='xfi_capture_clear_pending_v1', SESSION='xfi_tab_session_v1_',
-  RECOVERY='xfi_recovery_session_v1', OWNER=SESSION+'owner_';
+  RECOVERY='xfi_recovery_session_v1', OWNER=SESSION+'owner_', EXPORT_LEDGER='xfi_owned_exports_v1';
 const ctxSender=(tabId) => ({id:'fixture',tab:{id:tabId},url:'https://x.com/home',frameId:0});
 const popup={id:'fixture',url:'moz-extension://fixture/popup.html'};
 const clone=structuredClone;
 const tick=()=>new Promise((resolve)=>setImmediate(resolve));
 const gate=()=>{let enter,leave;const arrived=new Promise((r)=>enter=r);const released=new Promise((r)=>leave=r);return {arrived,leave,async hold(){enter();await released;}};};
-function makeBus() {
+function makeBus({ browserName = 'firefox' } = {}) {
   const local=new Map(), sessions=new Map(), tabs=new Map(), requests=[], deliveries=[];
   let handler=null, downloads=0, docClock=1000;
   const hooks={};
+  const browserDownloads = new Map();
+  let offscreenHandler = null;
+  function asRequest(callback) {
+    if (browserName !== 'chrome') return callback;
+    return (message, sender) => new Promise((resolve) => {
+      if (callback(message, sender, resolve) !== true) resolve(undefined);
+    });
+  }
   function storage(map,isLocal) {
     return {
       async get(keys) {
@@ -36,6 +45,7 @@ function makeBus() {
         return Object.fromEntries(list.filter((k)=>map.has(k)).map((k)=>[k,clone(map.get(k))]));
       },
       async set(values) {
+        if (isLocal) await hooks.beforeLocalSet?.(values);
         const changes={};
         for(const [k,v] of Object.entries(values)){
           changes[k]={oldValue:clone(map.get(k)),newValue:clone(v)};map.set(k,clone(v));
@@ -54,7 +64,7 @@ function makeBus() {
         if(modules.has(id))return modules.get(id);
         const x=id==='wxt/browser'
           ? new vm.SyntheticModule(['browser'],function(){this.setExport('browser',originBrowser);},{context,identifier:id})
-          : new vm.SourceTextModule(compiled[id],{context,identifier:id,initializeImportMeta(meta){meta.env={BROWSER:'firefox'};}});
+          : new vm.SourceTextModule(compiled[id],{context,identifier:id,initializeImportMeta(meta){meta.env={BROWSER:browserName};}});
         modules.set(id,x);return x;
       }
       const x=module(entry);
@@ -65,7 +75,10 @@ function makeBus() {
   }
   async function boot() {
     const api={
-      runtime:{id:'fixture',getURL:(p)=>'moz-extension://fixture'+p,onMessage:{addListener:(callback)=>{handler=callback;}}},
+      runtime:{id:'fixture',getURL:(p)=>'moz-extension://fixture'+p,
+        onMessage:{addListener:(callback)=>{handler=asRequest(callback);}},
+        sendMessage:(message)=>offscreenHandler?.(message, {id:'fixture'}),
+      },
       storage:common,
       tabs:{
         async query(options) { return [...tabs.values()].filter((tab)=>!options.url||tab.isX).map((tab)=>({id:tab.id,url:tab.isX?'https://x.com/home':'https://example.test/'})); },
@@ -78,9 +91,32 @@ function makeBus() {
           throw Error('unexpected tab command '+cmd.type);
         },
       },
-      downloads:{onChanged:{addListener(){}},async download(){downloads++;throw Error('unexpected synthetic download');},async search(){return [];}},
+      downloads: {
+        onChanged: { addListener() {} },
+        async download({ url, filename }) {
+          downloads += 1;
+          if (!hooks.acceptDownload) throw Error('unexpected synthetic download');
+          const item = { id: downloads, url, filename: `/Downloads/${filename}`, state: 'in_progress' };
+          browserDownloads.set(item.id, item);
+          await hooks.afterDownload?.(item);
+          return item.id;
+        },
+        async search({ id, url }) {
+          await hooks.beforeDownloadSearch?.();
+          return [...browserDownloads.values()].filter((item) => item.id === id || item.url === url).map((item) => clone(item));
+        },
+      },
     };
-    const load=globals(api);await load('extension/entrypoints/background.ts');await tick();
+    const chrome = {
+      runtime: { getContexts: async () => offscreenHandler ? [{}] : [] },
+      offscreen: { createDocument: async () => {
+        const offscreen = globals({ runtime: { id: 'fixture', onMessage: { addListener: (callback) => {
+          offscreenHandler = asRequest(callback);
+        } } } });
+        await offscreen('extension/entrypoints/offscreen/main.ts');
+      } },
+    };
+    const load=globals(api, { chrome });await load('extension/entrypoints/background.ts');await tick();
   }
   async function newPage(id,{blockEvents=false,holdDigest=null,entrypoint=false}={}) {
     const t={id,isX:true,blockEvents,noAck:false,listeners:[],page:null,dispatch:null,fire:null,observers:[]};
@@ -136,7 +172,7 @@ function makeBus() {
     return t.page.sessionId;
   }
   function clear(){return handler({type:'XFI_CLEAR_LOCAL_DATA'},popup);}
-  return {local,sessions,tabs,requests,deliveries,hooks,boot,newPage,startWith,clear,send:(m,s=popup)=>handler(m,s),downloadCount:()=>downloads};
+  return {local,sessions,tabs,requests,deliveries,hooks,browserDownloads,boot,newPage,startWith,clear,send:(m,s=popup)=>handler(m,s),downloadCount:()=>downloads};
 }
 function empty(page) {
   assert.equal(page.status().observationCount,0);assert.equal(page.status().state,'ARMED');
@@ -145,7 +181,133 @@ function empty(page) {
   assert.equal(page.durationTimer,null);assert.equal(page.intersectionObserver,null);assert.equal(page.mutationObserver,null);
   assert.equal(page.recentPartIdentities.size,0);assert.equal(page.writeWaiters.length,0);
 }
+async function stoppedChromiumCapture() {
+  const bus = makeBus({ browserName: 'chrome' });
+  bus.hooks.acceptDownload = true;
+  await bus.boot();
+  const tab = await bus.newPage(7);
+  tab.dispatch = (command) => {
+    if (command.type === 'XFI_EXPORT') return tab.page.exportPacket();
+    if (command.type === 'XFI_EXPORT_CHUNK') return tab.page.exportChunk(command.exportId, command.index);
+    if (command.type === 'XFI_EXPORT_RELEASE') return tab.page.releaseExport(command.exportId);
+    if (command.type === 'XFI_INVALIDATE_CAPTURE') return tab.page.invalidateCapture(command.clearEpoch);
+    throw Error(`Unexpected synthetic command ${command.type}`);
+  };
+  await bus.startWith(tab, 'synthetic-retry-observation');
+  assert.equal((await tab.page.stop()).ok, true);
+  return { bus, tab };
+}
+
 const cases=[
+ ['Chromium retry verifies the original browser download after the background is recreated', async () => {
+   const { bus } = await stoppedChromiumCapture();
+   bus.hooks.beforeDownloadSearch = async () => {
+     bus.hooks.beforeDownloadSearch = null;
+     throw Error('Synthetic browser verification failure');
+   };
+   const command = { type: 'XFI_SAVE_EXPORT', tabId: 7 };
+   const first = await bus.send(command);
+   assert.equal(first.ok, false);
+   assert.equal(first.retryable, true);
+   assert.equal(bus.local.has('xfi_last_export_v1'), false);
+   const download = bus.browserDownloads.get(1);
+   assert.ok(download);
+   download.state = 'complete';
+   bus.hooks.afterDownload = (item) => { item.state = 'complete'; };
+
+   await bus.boot();
+   const retry = await bus.send(command);
+   assert.equal(bus.downloadCount(), 1, 'Retry must not dispatch a second browser download');
+   assert.equal(retry.ok, true, retry.error);
+   assert.equal(retry.alreadyExported, true);
+   assert.equal(retry.sequence, 1);
+   assert.equal(retry.observationCount, 1);
+   assert.equal(retry.filename, download.filename.split('/').at(-1));
+ }],
+ ['Chromium can reconnect a launch that finished before its download ID was written, then Clear drops the link', async () => {
+   const { bus } = await stoppedChromiumCapture();
+   const command = { type: 'XFI_SAVE_EXPORT', tabId: 7 };
+   bus.hooks.beforeLocalSet = async (values) => {
+     const ledger = values[EXPORT_LEDGER];
+     if (ledger?.items.some(({ id }) => id === 1) && !ledger.launch) {
+       throw Error('Synthetic download ID write failure');
+     }
+   };
+   bus.hooks.beforeDownloadSearch = async () => { throw Error('Synthetic browser verification failure'); };
+   assert.equal((await bus.send(command)).retryable, true);
+   assert.equal(bus.local.get(EXPORT_LEDGER).launch.sequence, 1);
+   assert.equal(bus.local.get(EXPORT_LEDGER).items.length, 0);
+   assert.equal(bus.downloadCount(), 1);
+   bus.hooks.beforeLocalSet = null;
+   bus.hooks.beforeDownloadSearch = null;
+   bus.browserDownloads.get(1).state = 'complete';
+
+   // The tab is gone, so Retry uses the persistent recovered capture entry point.
+   bus.tabs.delete(7);
+   await bus.boot();
+   const retry = await bus.send({ type: 'XFI_EXPORT_SAVED_SESSION' });
+   assert.equal(retry.ok, true, retry.error);
+   assert.equal(retry.sequence, 1);
+   assert.equal(bus.downloadCount(), 1);
+   assert.equal(bus.local.get(EXPORT_LEDGER).launch, undefined);
+   assert.ok(bus.local.get(EXPORT_LEDGER).items[0].retryKey);
+   assert.equal((await bus.clear()).ok, true);
+   await bus.boot();
+   const overview = await bus.send({type:'XFI_GET_OVERVIEW'});
+   assert.equal(overview.recovery, null);
+   assert.equal(overview.lastExport, null);
+   assert.equal(overview.clearEpoch, 1);
+   assert.equal(bus.local.get(EXPORT_LEDGER).items[0].retryKey, undefined);
+   assert.equal(bus.browserDownloads.get(1).state, 'complete');
+   assert.equal((await bus.send({ type: 'XFI_EXPORT_SAVED_SESSION', clearEpoch: 1 })).error, 'NO_SAVED_SESSION');
+   assert.equal(bus.downloadCount(), 1);
+ }],
+ ['Chromium allows a new save when browser history confirms interruption and permits an explicit copy', async () => {
+   const { bus } = await stoppedChromiumCapture();
+   const command = { type: 'XFI_SAVE_EXPORT', tabId: 7 };
+   bus.hooks.afterDownload = (item) => { item.state = 'interrupted'; };
+   const failed = await bus.send(command);
+   assert.equal(failed.ok, false);
+   assert.equal(failed.error, 'DOWNLOAD_INTERRUPTED');
+   assert.equal(failed.retryable, true);
+   assert.equal(bus.local.has('xfi_last_export_v1'), false);
+
+   await bus.boot();
+   bus.hooks.afterDownload = (item) => { item.state = 'complete'; };
+   const retry = await bus.send(command);
+   assert.equal(retry.ok, true, retry.error);
+   assert.equal(retry.sequence, 2);
+   assert.equal(bus.downloadCount(), 2);
+   const duplicate = await bus.send(command);
+   assert.equal(duplicate.alreadyExported, true);
+   assert.equal(bus.downloadCount(), 2);
+   const copy = await bus.send({ ...command, forceCopy: true });
+   assert.equal(copy.ok, true, copy.error);
+   assert.equal(copy.sequence, 3);
+   assert.equal(bus.downloadCount(), 3);
+ }],
+ ['Chromium Clear fences a reserved export before browser dispatch', async () => {
+   const { bus } = await stoppedChromiumCapture();
+   const reservation = gate();
+   bus.hooks.beforeLocalSet = async (values) => {
+     if (values[EXPORT_LEDGER]?.launch) await reservation.hold();
+   };
+   const exporting = bus.send({ type: 'XFI_SAVE_EXPORT', tabId: 7 });
+   await reservation.arrived;
+   const clearing = bus.clear();
+   await tick();
+   reservation.leave();
+   const blocked = await exporting;
+   assert.equal(blocked.ok, false);
+   assert.equal(blocked.error, 'CAPTURE_CLEAR_PENDING');
+   assert.equal((await clearing).ok, true);
+   assert.equal(bus.downloadCount(), 0);
+   assert.equal(bus.local.get(EXPORT_LEDGER).launch, undefined);
+   await bus.boot();
+   const overview = await bus.send({ type: 'XFI_GET_OVERVIEW' });
+   assert.equal(overview.recovery, null);
+   assert.equal(overview.clearEpoch, 1);
+ }],
  ['Two current collectors scrub retained packets and acknowledged storage; no stale manual download',async()=>{
    const b=makeBus();await b.boot();const a=await b.newPage(7),z=await b.newPage(12);
    await b.startWith(a,'fixture-A');await b.startWith(z,'fixture-Z');
