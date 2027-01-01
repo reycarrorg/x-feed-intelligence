@@ -10,8 +10,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -62,6 +64,46 @@ class CLITests(unittest.TestCase):
             purged = self.command("purge", "--database", database, "--session", session, "--confirm-session", session, "--no-vacuum")
             self.assertEqual("PURGE_COMPLETED", purged["status"])
             self.assertTrue(backup.exists() and restored.exists(), "purge must preserve separately retained backup/restore copies")
+
+    def test_malformed_import_leaves_destination_untouched_while_valid_import_proceeds(self):
+        with patch.object(sys, "path", [str(ROOT / "src"), *sys.path]):
+            from xfi import cli
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            malformed = root / "malformed.json"
+            malformed.write_text('{"schema_version":"1.0.0",', encoding="utf-8")
+            unused_database = root / "unused" / "uninitialized.sqlite"
+            rejection = self.command("import", malformed, "--database", unused_database, expected=2)
+            self.assertEqual({"code": "REJECTED_SCHEMA", "status": "ERROR"}, rejection)
+            self.assertFalse(unused_database.parent.exists())
+
+            database = root / "shared.sqlite"
+            validation_started, finish_validation = Event(), Event()
+            load = cli.load_envelope
+
+            def pause_before_validation(packet):
+                validation_started.set()
+                if not finish_validation.wait(timeout=10):
+                    raise RuntimeError("synthetic validation gate timed out")
+                return load(packet)
+
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (patch.object(cli, "load_envelope", side_effect=pause_before_validation),
+                  redirect_stdout(stdout), redirect_stderr(stderr), ThreadPoolExecutor(max_workers=1) as pool):
+                invalid = pool.submit(cli.run, ["import", str(malformed), "--database", str(database)])
+                try:
+                    self.assertTrue(validation_started.wait(timeout=5))
+                    self.assertFalse(database.exists(), "malformed import opened SQLite during validation")
+                    valid = self.command("import", PACKET, "--database", database)
+                finally:
+                    finish_validation.set()
+                self.assertEqual(2, invalid.result(timeout=5))
+
+            self.assertGreater(valid["canonical_count"], 0)
+            self.assertEqual("", stdout.getvalue())
+            self.assertEqual(rejection, json.loads(stderr.getvalue()))
+            self.assertTrue(self.command("import", PACKET, "--database", database)["idempotent"])
 
     def test_restore_digest_error_retains_output_and_reports_safe_recovery(self):
         with patch.object(sys, "path", [str(ROOT / "src"), *sys.path]):
