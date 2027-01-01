@@ -88,8 +88,9 @@ def run(arguments: list[str] | None = None) -> int:
             envelope = load_envelope(args.packet)
             result = {"status": "VALID", "session_id": envelope["session"]["session_id"], "content_digest": envelope["content_digest"]}
         elif args.command == "import":
+            envelope = load_envelope(args.packet)
             with Store(args.database) as store:
-                imported = store.import_envelope(load_envelope(args.packet))
+                imported = store.import_envelope(envelope)
                 result = {"status": "IMPORTED", **imported.__dict__}
         elif args.command == "analyze":
             with Store(args.database) as store:

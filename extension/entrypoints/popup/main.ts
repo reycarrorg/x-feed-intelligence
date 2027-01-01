@@ -137,8 +137,9 @@ let durableClearPending = false;
 let observedClearEpoch = 0;
 let refreshing = false;
 let primaryKind: PrimaryKind = 'demo';
-let lastExportFailure: { code: string; source: 'live' | 'recovery' } | null = null;
+let lastExportFailure: { code: string; source: 'live' | 'recovery'; forceCopy: boolean } | null = null;
 let lastExportedSignature: string | null = null;
+let recommendationImportRequest = 0;
 let activeSection: TabId = 'capture';
 let selectedSourceSlug: string | null = null;
 let recItems: RecommendationItem[] = [];
@@ -429,8 +430,7 @@ function renderView(): void {
     const savedCount = status.observationCount;
     const totalCount = status.totalObservationCount;
     const slug = resolveCurrentSourceSlug();
-    const sig = status.sessionId ? `${status.sessionId}:${savedCount}:${status.state}` : null;
-    const alreadySaved = !!(sig && (lastExportedSignature === sig || (overview?.lastExport?.sessionId === status.sessionId && overview.lastExport.observationCount === savedCount && ['STOPPED', 'LIMIT_REACHED', 'ERROR'].includes(status.state))));
+    const alreadySaved = hasSavedCurrentCapture(status);
 
     el.sourceBadge.hidden = false;
     el.sourceBadge.textContent = slug;
@@ -787,6 +787,15 @@ async function refresh(): Promise<void> {
   }
 }
 
+function hasSavedCurrentCapture(status: CollectorStatus | null): boolean {
+  if (!status?.sessionId || !['STOPPED', 'LIMIT_REACHED', 'ERROR'].includes(status.state)) return false;
+  const signature = `${status.sessionId}:${status.observationCount}:${status.state}:${status.snapshotRevision ?? ''}`;
+  if (lastExportedSignature === signature) return true;
+  const saved = overview?.lastExport;
+  return saved?.sessionId === status.sessionId && saved.observationCount === status.observationCount &&
+    (saved.snapshotRevision === undefined || status.snapshotRevision === undefined || saved.snapshotRevision === status.snapshotRevision);
+}
+
 async function runExport(source: 'live' | 'recovery', forceCopy = false): Promise<void> {
   if (busy || durableClearPending) return;
   const generation = clearViewGeneration;
@@ -801,14 +810,14 @@ async function runExport(source: 'live' | 'recovery', forceCopy = false): Promis
     if (generation !== clearViewGeneration) return;
     if (!reply?.ok) {
       const code = reply?.error || 'EXPORT_FAILED';
-      lastExportFailure = { code, source };
+      lastExportFailure = { code, source, forceCopy };
       const info = explainCode(code);
       setFeedback(`${info.title}. Your posts are still saved—select Retry export.`, 'error');
       return;
     }
     lastExportFailure = null;
     if (reply.sessionId && typeof reply.observationCount === 'number' && latestStatus) {
-      lastExportedSignature = `${reply.sessionId}:${reply.observationCount}:${latestStatus.state}`;
+      lastExportedSignature = `${reply.sessionId}:${reply.observationCount}:${latestStatus.state}:${reply.snapshotRevision ?? ''}`;
     }
     await loadOverview();
     if (generation !== clearViewGeneration) return;
@@ -818,7 +827,7 @@ async function runExport(source: 'live' | 'recovery', forceCopy = false): Promis
     );
   } catch {
     if (generation !== clearViewGeneration) return;
-    lastExportFailure = { code: 'EXPORT_FAILED', source };
+    lastExportFailure = { code: 'EXPORT_FAILED', source, forceCopy };
     setFeedback('Export did not complete. Your posts are still saved—select Retry export.', 'error');
   } finally {
     if (generation === clearViewGeneration) { busy = false; await refresh(); }
@@ -926,13 +935,13 @@ async function handlePrimaryClick(): Promise<void> {
       await runTabCommand({ type: 'XFI_RESUME', ...currentStartOptions() });
       break;
     case 'export_live':
-      await runExport('live');
+      await runExport('live', hasSavedCurrentCapture(latestStatus));
       break;
     case 'export_recovery':
       await runExport('recovery');
       break;
     case 'retry_export':
-      await runExport(lastExportFailure?.source || (confirmedXTab ? 'live' : 'recovery'));
+      await runExport(lastExportFailure?.source || (confirmedXTab ? 'live' : 'recovery'), lastExportFailure?.forceCopy);
       break;
     case 'demo':
       openDemo();
@@ -974,10 +983,8 @@ el.secondaryScroll.addEventListener('click', () => {
   void runTabCommand(latestStatus?.autoScroll ? { type: 'XFI_SCROLL_STOP' } : { type: 'XFI_SCROLL_START', scrollRate: currentSettings.scrollRate });
 });
 el.secondaryExport.addEventListener('click', () => {
-  const alreadySaved = confirmedXTab && latestStatus && ['STOPPED', 'LIMIT_REACHED', 'ERROR'].includes(latestStatus.state) &&
-    (lastExportedSignature === `${latestStatus.sessionId}:${latestStatus.observationCount}:${latestStatus.state}` ||
-      (overview?.lastExport?.sessionId === latestStatus.sessionId && overview.lastExport.observationCount === latestStatus.observationCount));
-  void runExport(confirmedXTab ? 'live' : 'recovery', !!alreadySaved);
+  const alreadySaved = confirmedXTab && hasSavedCurrentCapture(latestStatus);
+  void runExport(confirmedXTab ? 'live' : 'recovery', alreadySaved);
 });
 el.secondaryStop.addEventListener('click', () => void runTabCommand({ type: 'XFI_STOP' }));
 el.secondaryDemo.addEventListener('click', openDemo);
@@ -1010,26 +1017,40 @@ el.copyTemplateBtn.addEventListener('click', async () => {
   }
 });
 
-async function importRecText(raw: string): Promise<void> {
-  const parsed = parseRecommendationsInput(raw);
-  if (parsed.error) {
-    el.recFeedback.textContent = parsed.error;
-    return;
-  }
-  const res = await mergeRecommendations(parsed.items);
-  recItems = await getRecommendations();
-  el.recInput.value = '';
-  el.recFeedback.textContent = `Imported ${res.added} new item(s)${parsed.rejected ? ` (${parsed.rejected} skipped)` : ''}.`;
-  renderRecommendations();
+function showRecommendationImportFeedback(request: number, message: string): void {
+  if (request === recommendationImportRequest) el.recFeedback.textContent = message;
 }
 
-el.recImportBtn.addEventListener('click', () => void importRecText(el.recInput.value));
+async function importRecText(raw: string, request: number, pasted = false): Promise<void> {
+  const parsed = parseRecommendationsInput(raw);
+  if (parsed.error) {
+    showRecommendationImportFeedback(request, parsed.error);
+    return;
+  }
+  try {
+    const res = await mergeRecommendations(parsed.items);
+    recItems = await getRecommendations();
+    if (pasted && request === recommendationImportRequest && el.recInput.value === raw) el.recInput.value = '';
+    showRecommendationImportFeedback(request, `Imported ${res.added} new item(s)${parsed.rejected ? ` (${parsed.rejected} skipped)` : ''}.`);
+    renderRecommendations();
+  } catch {
+    showRecommendationImportFeedback(request, 'Could not save recommendations. Try importing the same JSON again.');
+  }
+}
+
+el.recImportBtn.addEventListener('click', () => void importRecText(el.recInput.value, ++recommendationImportRequest, true));
 el.recFileInput.addEventListener('change', async () => {
   const file = el.recFileInput.files?.[0];
   if (!file) return;
-  try { await importRecText(await file.text()); }
-  catch { el.recFeedback.textContent = 'Could not read that file.'; }
+  const request = ++recommendationImportRequest;
   el.recFileInput.value = '';
+  let raw: string;
+  try { raw = await file.text(); }
+  catch {
+    showRecommendationImportFeedback(request, 'Could not read that file.');
+    return;
+  }
+  await importRecText(raw, request);
 });
 for (const chip of el.recFilters) {
   chip.addEventListener('click', () => {

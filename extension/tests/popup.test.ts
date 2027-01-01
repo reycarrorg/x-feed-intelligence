@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   request: vi.fn(),
   remove: vi.fn(),
   localData: new Map<string, unknown>(),
+  writeReviewQueue: vi.fn(async (): Promise<void> => undefined),
 }));
 
 vi.mock('wxt/browser', () => ({
@@ -33,6 +34,7 @@ vi.mock('wxt/browser', () => ({
           return Object.fromEntries(list.filter((k) => mocks.localData.has(k)).map((k) => [k, mocks.localData.get(k)]));
         }),
         set: vi.fn(async (values: Record<string, unknown>) => {
+          if ('xfi_recommendations_v1' in values) await mocks.writeReviewQueue();
           for (const [k, v] of Object.entries(values)) mocks.localData.set(k, v);
         }),
       },
@@ -79,6 +81,17 @@ const emptyOverview: BackgroundOverview = {
   storageMeta: { version: 2, installedAt: null, updatedAt: null, previousVersion: null },
 };
 
+const syntheticReviewJson = JSON.stringify({
+  format: 'xfi_recommendations_v1',
+  recommendations: [{ action: 'read', url: 'https://x.com/xfisyn_compat/status/9990000000000000013' }],
+});
+
+function chooseReviewFile(read: () => Promise<string>): void {
+  const input = document.querySelector<HTMLInputElement>('#rec-file-input')!;
+  Object.defineProperty(input, 'files', { configurable: true, value: [{ text: read }] });
+  input.dispatchEvent(new Event('change'));
+}
+
 let tick: () => void;
 
 beforeEach(() => {
@@ -86,6 +99,7 @@ beforeEach(() => {
   vi.resetModules();
   vi.clearAllMocks();
   mocks.localData.clear();
+  mocks.writeReviewQueue.mockReset().mockResolvedValue(undefined);
   mocks.localData.set('xfi_settings_v1', { autoScrollOnStart: true, scrollRate: 360, exportSubfolder: 'XFI', showPageBadge: true, onboardingDone: true });
   vi.spyOn(window, 'setInterval').mockImplementation((handler) => {
     tick = handler as () => void;
@@ -358,6 +372,52 @@ describe('consumer popup experience', () => {
     expect(confirm.textContent).toBe('Yes, clear data');
   });
 
+  it('keeps the malformed file error when an earlier valid paste finishes saving', async () => {
+    await import('../entrypoints/popup/main');
+    document.querySelector<HTMLButtonElement>('#tab-actions')!.click();
+    const input = document.querySelector<HTMLTextAreaElement>('#rec-input')!;
+    const feedback = document.querySelector<HTMLElement>('#rec-feedback')!;
+    let resumeWrite!: () => void;
+    const pendingWrite = new Promise<void>((resolve) => { resumeWrite = resolve; });
+    mocks.writeReviewQueue.mockImplementationOnce(() => pendingWrite);
+    input.value = syntheticReviewJson;
+    document.querySelector<HTMLButtonElement>('#rec-import-btn')!.click();
+    const parseError = 'Could not parse JSON. Paste the JSON block returned by ChatGPT.';
+    try {
+      await vi.waitFor(() => expect(mocks.writeReviewQueue).toHaveBeenCalledOnce());
+      chooseReviewFile(async () => '{"format":"xfi_recommendations_v1",');
+      await vi.waitFor(() => expect(feedback.textContent).toBe(parseError));
+      input.value = 'A newer draft';
+    } finally {
+      resumeWrite();
+    }
+    await vi.waitFor(() => expect(document.querySelectorAll('#rec-list .rec-card')).toHaveLength(1));
+    expect(feedback.textContent).toBe(parseError);
+    expect(input.value).toBe('A newer draft');
+    expect(mocks.createTab).not.toHaveBeenCalled();
+    expect(mocks.request).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes a recommendation save failure from a read failure and retries the file', async () => {
+    await import('../entrypoints/popup/main');
+    document.querySelector<HTMLButtonElement>('#tab-actions')!.click();
+    const feedback = document.querySelector<HTMLElement>('#rec-feedback')!;
+    chooseReviewFile(async () => { throw Error('Synthetic file read failure'); });
+    await vi.waitFor(() => expect(feedback.textContent).toBe('Could not read that file.'));
+
+    mocks.writeReviewQueue.mockRejectedValueOnce(Error('Synthetic queue storage failure'));
+    chooseReviewFile(async () => syntheticReviewJson);
+    await vi.waitFor(() => expect(mocks.writeReviewQueue).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(feedback.textContent).toBe('Could not save recommendations. Try importing the same JSON again.'));
+    expect(mocks.localData.has('xfi_recommendations_v1')).toBe(false);
+
+    chooseReviewFile(async () => syntheticReviewJson);
+    await vi.waitFor(() => expect(feedback.textContent).toBe('Imported 1 new item(s).'));
+    expect(document.querySelector('#rec-list .rec-card')?.getAttribute('data-status')).toBe('pending');
+    expect(mocks.createTab).not.toHaveBeenCalled();
+    expect(mocks.request).not.toHaveBeenCalled();
+  });
+
   it('switches across Quick feeds and imports, filters, and reviews ChatGPT recommendations in Actions', async () => {
     await import('../entrypoints/popup/main');
     await vi.waitFor(() => expect(document.querySelectorAll('#feeds-grid .feed-btn')).toHaveLength(6));
@@ -387,5 +447,15 @@ describe('consumer popup experience', () => {
     const buttons = Array.from(document.querySelectorAll('#rec-list .rec-card button')) as HTMLButtonElement[];
     buttons.find((b) => b.textContent === 'Done')!.click();
     await vi.waitFor(() => expect(document.querySelector('#actions-count-pill')?.textContent).toBe('1'));
+
+    vi.resetModules();
+    document.body.innerHTML = POPUP_BODY;
+    await import('../entrypoints/popup/main');
+    document.querySelector<HTMLButtonElement>('#tab-actions')!.click();
+    await vi.waitFor(() => expect(document.querySelectorAll('#rec-list .rec-card[data-status="done"]')).toHaveLength(1));
+    chooseReviewFile(async () => payload);
+    await vi.waitFor(() => expect(document.querySelector('#rec-feedback')?.textContent).toBe('Imported 0 new item(s).'));
+    expect(document.querySelectorAll('#rec-list .rec-card')).toHaveLength(2);
+    expect(document.querySelectorAll('#rec-list .rec-card[data-status="done"]')).toHaveLength(1);
   });
 });
