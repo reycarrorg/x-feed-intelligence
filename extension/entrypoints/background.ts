@@ -233,7 +233,7 @@ async function triggerScheduledCapture(label: string): Promise<void> {
 }
 
 const ownedUrls = new Map<number, string>();
-const downloadWaiters = new Map<number, (state: string) => void>();
+const downloadWaiters = new Map<number, () => void>();
 let offscreenCreating: Promise<void> | null = null;
 let exportBusy = false;
 let exportGeneration = 0;
@@ -348,24 +348,23 @@ function releaseOwnedUrl(id: number, recoveredUrl?: string): void {
 
 async function waitForDownload(id: number, url: string, timeoutMs = 60_000): Promise<string> {
   const deadline = Date.now() + timeoutMs;
-  let notifiedState: string | null = null;
-  const listener = new Promise<string>((resolve) => {
-    downloadWaiters.set(id, (state) => {
-      notifiedState = state;
-      resolve(state);
+  let notified = false;
+  const listener = new Promise<void>((resolve) => {
+    downloadWaiters.set(id, () => {
+      notified = true;
+      resolve();
     });
   });
   try {
     while (Date.now() < deadline) {
-      if (notifiedState === 'interrupted') throw new Error('DOWNLOAD_INTERRUPTED');
       const [item] = await browser.downloads.search({ id });
       if (item && (item.id !== id || item.url !== url)) throw new Error('DOWNLOAD_NOT_VERIFIED');
       if (item?.state === 'complete' && item.filename) return item.filename;
       if (item?.state === 'interrupted') throw new Error('DOWNLOAD_INTERRUPTED');
       const delay = new Promise((resolve) => setTimeout(resolve, 250));
-      // A completion event can arrive before search exposes the filename.
-      // Poll at the normal interval once that one-shot event has fired.
-      await (notifiedState ? delay : Promise.race([listener, delay]));
+      // Notifications can be delayed or duplicated. Use them to wake this
+      // poll, then let current browser history determine the outcome.
+      await (notified ? delay : Promise.race([listener, delay]));
     }
     throw new Error('DOWNLOAD_NOT_VERIFIED');
   } finally {
@@ -1162,11 +1161,8 @@ export default defineBackground(() => {
 
   browser.downloads.onChanged.addListener((delta) => {
     const state = delta.state?.current;
-    if (state === 'complete' || state === 'interrupted') {
-      const waiter = downloadWaiters.get(delta.id);
-      if (waiter) waiter(state);
-      else releaseOwnedUrl(delta.id);
-    }
+    if (state !== 'complete' && state !== 'interrupted') return;
+    downloadWaiters.get(delta.id)?.();
     void reconcileOwnedExports(({ id, url }) => releaseOwnedUrl(id, url)).catch(() => undefined);
   });
 

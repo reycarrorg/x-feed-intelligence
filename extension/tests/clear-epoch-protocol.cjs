@@ -3,6 +3,7 @@
  * Storage, tab dispatch, timers, DOM and download facilities are synthetic only.
  */
 const assert = require('node:assert/strict');
+const { resolveObjectURL } = require('node:buffer');
 const vm = require('node:vm');
 const { stripTypeScriptTypes } = require('node:module');
 const { posix, resolve } = require('node:path');
@@ -28,9 +29,10 @@ const tick=()=>new Promise((resolve)=>setImmediate(resolve));
 const gate=()=>{let enter,leave;const arrived=new Promise((r)=>enter=r);const released=new Promise((r)=>leave=r);return {arrived,leave,async hold(){enter();await released;}};};
 function makeBus({ browserName = 'firefox' } = {}) {
   const local=new Map(), sessions=new Map(), tabs=new Map(), requests=[], deliveries=[];
-  let handler=null, downloads=0, docClock=1000;
+  let handler=null, downloadChanged=null, downloads=0, docClock=1000;
   const hooks={};
   const browserDownloads = new Map();
+  const downloadPackets = new Map();
   let offscreenHandler = null;
   function asRequest(callback) {
     if (browserName !== 'chrome') return callback;
@@ -92,18 +94,24 @@ function makeBus({ browserName = 'firefox' } = {}) {
         },
       },
       downloads: {
-        onChanged: { addListener() {} },
+        onChanged: { addListener(callback) { downloadChanged = callback; } },
         async download({ url, filename }) {
           downloads += 1;
           if (!hooks.acceptDownload) throw Error('unexpected synthetic download');
           const item = { id: downloads, url, filename: `/Downloads/${filename}`, state: 'in_progress' };
+          const blob = resolveObjectURL(url);
+          if (blob) downloadPackets.set(item.id, JSON.parse(await blob.text()));
+          await hooks.beforeDownloadVisible?.(item);
           browserDownloads.set(item.id, item);
           await hooks.afterDownload?.(item);
           return item.id;
         },
-        async search({ id, url }) {
-          await hooks.beforeDownloadSearch?.();
-          return [...browserDownloads.values()].filter((item) => item.id === id || item.url === url).map((item) => clone(item));
+        async search(query) {
+          const { id, url } = query;
+          await hooks.beforeDownloadSearch?.(query);
+          const items = [...browserDownloads.values()].filter((item) => item.id === id || item.url === url).map((item) => clone(item));
+          await hooks.afterDownloadSearch?.(query, items);
+          return items;
         },
       },
     };
@@ -172,7 +180,10 @@ function makeBus({ browserName = 'firefox' } = {}) {
     return t.page.sessionId;
   }
   function clear(){return handler({type:'XFI_CLEAR_LOCAL_DATA'},popup);}
-  return {local,sessions,tabs,requests,deliveries,hooks,browserDownloads,boot,newPage,startWith,clear,send:(m,s=popup)=>handler(m,s),downloadCount:()=>downloads};
+  return {local,sessions,tabs,requests,deliveries,hooks,browserDownloads,downloadPackets,boot,newPage,startWith,clear,
+    send:(m,s=popup)=>handler(m,s),downloadCount:()=>downloads,
+    emitDownload:(id,state)=>downloadChanged({ id, state: { current: state } }),
+  };
 }
 function empty(page) {
   assert.equal(page.status().observationCount,0);assert.equal(page.status().state,'ARMED');
@@ -198,7 +209,115 @@ async function stoppedChromiumCapture() {
   return { bus, tab };
 }
 
+function assertFreshCapture(bus, freshSessionId, oldSessionId, verified) {
+  const fresh = bus.local.get(RECOVERY).snapshot;
+  assert.equal(fresh.sessionId, freshSessionId);
+  assert.deepEqual(fresh.observations.map((post) => post.observation_id), ['fresh-after-clear']);
+  assert.equal(bus.sessions.get(SESSION+'7').sessionId, freshSessionId);
+  assert.equal(JSON.stringify([...bus.sessions.values()]).includes(oldSessionId), false);
+  const records = Object.values(bus.local.get('xfi_verified_exports_v1'));
+  assert.equal(records.length, 1);
+  assert.equal(records[0].sessionId, freshSessionId);
+  assert.equal(records[0].downloadId, 2);
+  assert.equal(records[0].sequence, verified.sequence);
+  assert.equal(records[0].filename, verified.filename);
+  assert.equal(bus.local.get('xfi_last_export_v1').sessionId, freshSessionId);
+  const ledger = bus.local.get(EXPORT_LEDGER);
+  assert.deepEqual(ledger.items.map(({ id, sequence }) => [id, sequence]).sort(), [[1, 1], [2, 2]]);
+  assert.equal(ledger.items.find((item) => item.id === 1).retryKey, undefined);
+  assert.equal(JSON.stringify(ledger).includes(oldSessionId), false);
+  const packet = bus.downloadPackets.get(2);
+  assert.equal(packet.session.session_id, freshSessionId);
+  assert.deepEqual(packet.observations.map((post) => post.observation_id), ['fresh-after-clear']);
+}
+
 const cases=[
+ ['Chromium uses current history after late download callbacks, preserving Clear and the fresh export', async () => {
+   const { bus, tab } = await stoppedChromiumCapture();
+   const oldSessionId = tab.page.status().sessionId;
+   const lateDispatch = gate();
+   bus.hooks.afterDownload = async (item) => { if (item.id === 1) await lateDispatch.hold(); };
+   const old = bus.send({ type: 'XFI_SAVE_EXPORT', tabId: 7 });
+   await lateDispatch.arrived;
+   assert.equal((await bus.clear()).ok, true);
+   await bus.boot();
+   const freshSessionId = await bus.startWith(tab, 'fresh-after-clear');
+   assert.equal((await tab.page.stop()).ok, true);
+   const firstFreshPoll = gate();
+   bus.hooks.afterDownloadSearch = async ({ id }, items) => {
+     if (id !== 2 || items[0]?.state !== 'in_progress') return;
+     bus.hooks.afterDownloadSearch = null;
+     await firstFreshPoll.hold();
+   };
+   const fresh = bus.send({ type: 'XFI_SAVE_EXPORT', tabId: 7, clearEpoch: 1 });
+   await firstFreshPoll.arrived;
+   bus.browserDownloads.get(1).state = 'complete';
+   bus.browserDownloads.get(2).state = 'complete';
+   bus.emitDownload(1, 'complete');
+   bus.emitDownload(1, 'complete');
+   // A delayed notification from before the transfer was resumed contradicts
+   // current browser history. It must only prompt another history check.
+   bus.emitDownload(2, 'interrupted');
+   firstFreshPoll.leave();
+   lateDispatch.leave();
+   const verified = await fresh;
+   assert.equal((await old).error, 'CAPTURE_CLEAR_PENDING');
+   assert.equal(verified.ok, true, verified.error);
+   assert.equal(verified.sequence, 2);
+   assertFreshCapture(bus, freshSessionId, oldSessionId, verified);
+   const identity = clone(bus.local.get('xfi_last_export_v1'));
+   bus.emitDownload(1, 'complete');
+   bus.emitDownload(2, 'complete');
+   bus.emitDownload(2, 'complete');
+   await bus.send({ type: 'XFI_GET_OVERVIEW' });
+   const duplicate = await bus.send({ type: 'XFI_EXPORT_SAVED_SESSION', clearEpoch: 1 });
+   assert.equal(duplicate.alreadyExported, true);
+   assert.equal(duplicate.filename, verified.filename);
+   assert.equal(duplicate.sequence, verified.sequence);
+   assert.deepEqual(bus.local.get('xfi_last_export_v1'), identity);
+   assert.equal(bus.downloadCount(), 2);
+   assertFreshCapture(bus, freshSessionId, oldSessionId, verified);
+ }],
+ ['Chromium Clear releases the launch slot before an old browser dispatch becomes visible', async () => {
+   const { bus, tab } = await stoppedChromiumCapture();
+   const oldSessionId = tab.page.status().sessionId;
+   const lateHistory = gate();
+   const lateDispatch = gate();
+   bus.hooks.beforeDownloadVisible = async (item) => { if (item.id === 1) await lateHistory.hold(); };
+   bus.hooks.afterDownload = async (item) => {
+     item.state = 'complete';
+     if (item.id === 1) await lateDispatch.hold();
+   };
+   const old = bus.send({ type: 'XFI_SAVE_EXPORT', tabId: 7 });
+   await lateHistory.arrived;
+   try {
+     assert.equal((await bus.clear()).ok, true);
+     await bus.boot();
+     assert.equal(bus.browserDownloads.has(1), false);
+     const freshSessionId = await bus.startWith(tab, 'fresh-after-clear');
+     assert.equal((await tab.page.stop()).ok, true);
+     const verified = await bus.send({ type: 'XFI_SAVE_EXPORT', tabId: 7, clearEpoch: 1 });
+     assert.equal(verified.ok, true, verified.error);
+     assert.equal(verified.sequence, 2);
+
+     lateHistory.leave();
+     await lateDispatch.arrived;
+     // The new worker handles completion before the original API call returns.
+     bus.emitDownload(1, 'complete');
+     bus.emitDownload(1, 'complete');
+     await bus.send({ type: 'XFI_GET_OVERVIEW' });
+     assert.equal(bus.browserDownloads.get(1).state, 'complete');
+     assert.equal(bus.downloadCount(), 2);
+     assertFreshCapture(bus, freshSessionId, oldSessionId, verified);
+     lateDispatch.leave();
+     assert.equal((await old).error, 'CAPTURE_CLEAR_PENDING');
+     assertFreshCapture(bus, freshSessionId, oldSessionId, verified);
+   } finally {
+     lateHistory.leave();
+     lateDispatch.leave();
+     await old;
+   }
+ }],
  ['Chromium retry verifies the original browser download after the background is recreated', async () => {
    const { bus } = await stoppedChromiumCapture();
    bus.hooks.beforeDownloadSearch = async () => {
@@ -470,4 +589,7 @@ const cases=[
    } finally {initial.leave();}
  }],
 ];
-(async()=>{let n=0;for(const [name,run] of cases){const timeout=setTimeout(()=>{console.error('TIMEOUT',name);process.exit(1);},3500);try{await run();n++;console.log('PASS',name);}catch(e){console.error('FAIL',name);console.error(e);process.exitCode=1;break;}finally{clearTimeout(timeout);}}console.log(n+'/'+cases.length+' synthetic protocol tests passed');})();
+const selector = process.argv.find((arg) => arg.startsWith('--case='))?.slice('--case='.length);
+const selected = selector ? cases.filter(([name]) => name.includes(selector)) : cases;
+if (selected.length === 0) throw Error('No synthetic cases matched the selector');
+(async()=>{let n=0;for(const [name,run] of selected){const timeout=setTimeout(()=>{console.error('TIMEOUT',name);process.exit(1);},3500);try{await run();n++;console.log('PASS',name);}catch(e){console.error('FAIL',name);console.error(e);process.exitCode=1;break;}finally{clearTimeout(timeout);}}console.log(n+'/'+selected.length+' synthetic protocol tests passed');})();

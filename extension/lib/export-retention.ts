@@ -13,7 +13,8 @@ type Owned = {
   retryKey?: string;
 };
 type Launch = Pick<Owned, 'sequence' | 'url' | 'continuousPart' | 'retryKey'> & { reservedAt: number };
-type Ledger = { nextSequence: number; items: Owned[]; launch?: Launch };
+type Ledger = { nextSequence: number; items: Owned[]; launch?: Launch; clearedLaunches?: Array<Omit<Launch, 'retryKey'>> };
+const MAX_TRACKED_DOWNLOADS = 200;
 const LAUNCH_LOOKUP_GRACE_MS = 10_000;
 export type OwnedDownload = Pick<Owned, 'id' | 'sequence' | 'url'>;
 
@@ -64,20 +65,38 @@ async function exactItem(item: Owned): Promise<{ id: number; url: string; filena
   return found;
 }
 
+function findLaunch(ledger: Ledger, url: string): Launch | undefined {
+  return ledger.launch?.url === url ? ledger.launch : ledger.clearedLaunches?.find((launch) => launch.url === url);
+}
+
+function forgetLaunch(ledger: Ledger, url: string): void {
+  if (ledger.launch?.url === url) {
+    delete ledger.launch;
+    return;
+  }
+  const remaining = ledger.clearedLaunches?.filter((launch) => launch.url !== url);
+  if (remaining?.length) ledger.clearedLaunches = remaining;
+  else delete ledger.clearedLaunches;
+}
+
 function assignDownload(ledger: Ledger, launch: Launch, id: number): void {
   const { reservedAt: _reservedAt, ...metadata } = launch;
   ledger.items.push({ ...metadata, id, filename: null, state: 'pending' });
-  delete ledger.launch;
+  forgetLaunch(ledger, launch.url);
+}
+
+async function exactLaunchDownload(launch: Launch) {
+  // The background may have stopped between browser dispatch and saving the
+  // returned download ID. Only the exact, unique Blob URL can reattach it.
+  const matches = (await browser.downloads.search({ url: launch.url })).filter((item) => item.url === launch.url);
+  if (matches.length > 1) throw new Error('DOWNLOAD_NOT_VERIFIED');
+  return matches[0];
 }
 
 async function reconcileLaunch(ledger: Ledger): Promise<void> {
   const launch = ledger.launch;
   if (!launch) return;
-  // The background may have stopped between browser dispatch and saving the
-  // returned download ID. Only the exact, unique Blob URL can reattach it.
-  const matches = (await browser.downloads.search({ url: launch.url })).filter((item) => item.url === launch.url);
-  if (matches.length > 1) throw new Error('DOWNLOAD_NOT_VERIFIED');
-  const found = matches[0];
+  const found = await exactLaunchDownload(launch);
   if (found) {
     assignDownload(ledger, launch, found.id);
   } else if (Date.now() - launch.reservedAt >= LAUNCH_LOOKUP_GRACE_MS) {
@@ -99,6 +118,14 @@ export function reconcileOwnedExports(onFinished?: (item: OwnedDownload) => void
     const ledger = await read();
     await reconcileLaunch(ledger);
     let warning: string | null = null;
+    let changed = false;
+    for (const launch of ledger.clearedLaunches ?? []) {
+      const found = await exactLaunchDownload(launch).catch(() => undefined);
+      if (found) {
+        assignDownload(ledger, launch, found.id);
+        changed = true;
+      }
+    }
     for (const item of [...ledger.items]) {
       const found = await exactItem(item);
       if (!found) {
@@ -108,22 +135,25 @@ export function reconcileOwnedExports(onFinished?: (item: OwnedDownload) => void
       if (found.state === 'interrupted') {
         onFinished?.(item);
         ledger.items = ledger.items.filter((owned) => owned.id !== item.id);
+        changed = true;
         continue;
       }
       if (found.state === 'complete' && item.state === 'pending') {
         onFinished?.(item);
         item.state = 'complete';
         item.filename = found.filename;
+        changed = true;
       }
     }
     const completed = ledger.items.filter((item) => item.state === 'complete');
-    if (ledger.items.length > 200) {
+    if (ledger.items.length > MAX_TRACKED_DOWNLOADS && completed.length) {
       const removableIds = new Set(
-        completed.sort((a, b) => a.sequence - b.sequence).slice(0, ledger.items.length - 200).map((item) => item.id),
+        completed.sort((a, b) => a.sequence - b.sequence).slice(0, ledger.items.length - MAX_TRACKED_DOWNLOADS).map((item) => item.id),
       );
       ledger.items = ledger.items.filter((item) => !removableIds.has(item.id));
+      changed = true;
     }
-    await write(ledger);
+    if (changed) await write(ledger);
     return { retained: completed.length, warning };
   });
 }
@@ -168,8 +198,8 @@ export async function startOwnedExport(
   } catch (error) {
     await inLedgerOrder(async () => {
       const ledger = await read();
-      if (ledger.launch?.url !== url) return;
-      delete ledger.launch;
+      if (!findLaunch(ledger, url)) return;
+      forgetLaunch(ledger, url);
       await write(ledger);
     }).catch(() => undefined);
     throw error;
@@ -178,8 +208,9 @@ export async function startOwnedExport(
   // fails. A later worker can recover its ID using the saved reservation.
   await inLedgerOrder(async () => {
     const ledger = await read();
-    if (ledger.launch?.url !== url) return;
-    assignDownload(ledger, ledger.launch, id);
+    const pending = findLaunch(ledger, url);
+    if (!pending) return;
+    assignDownload(ledger, pending, id);
     await write(ledger);
   }).catch(() => undefined);
   return { id, sequence, url, filename: leafName };
@@ -202,12 +233,18 @@ export function findUnverifiedOwnedExport(retryKey: string, verifiedId?: number)
 export function clearOwnedExportRetryKeys(): Promise<void> {
   return inLedgerOrder(async () => {
     const ledger = await read();
-    if (!ledger.launch?.retryKey && !ledger.items.some((item) => item.retryKey)) return;
-    if (ledger.launch) delete ledger.launch.retryKey;
+    if (!ledger.launch && !ledger.items.some((item) => item.retryKey)) return;
+    if (ledger.launch) {
+      // Preserve ownership if the browser has already accepted the file, but
+      // free the launch slot and erase the connection to the cleared capture.
+      const { retryKey: _retryKey, ...detached } = ledger.launch;
+      ledger.clearedLaunches = [...(ledger.clearedLaunches ?? []), detached].slice(-MAX_TRACKED_DOWNLOADS);
+      delete ledger.launch;
+    }
     for (const item of ledger.items) delete item.retryKey;
     await write(ledger);
     const persisted = await read();
-    if (persisted.launch?.retryKey || persisted.items.some((item) => item.retryKey)) throw new Error('CLEAR_NOT_VERIFIED');
+    if (persisted.launch || persisted.items.some((item) => item.retryKey)) throw new Error('CLEAR_NOT_VERIFIED');
   });
 }
 
