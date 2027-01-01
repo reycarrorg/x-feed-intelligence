@@ -1,4 +1,25 @@
-# X Feed Intelligence
+<div align="center">
+  <img src="docs/branding/v2/XFI-Icon-128-v2.png" width="112" alt="X Feed Intelligence icon">
+  <h1>X Feed Intelligence</h1>
+  <p><strong>Trace repeated posts back to the source evidence in a feed review.</strong></p>
+  <p>Local analysis · Recording and browser inputs · Research build</p>
+  <p><a href="#quick-start">Quick start</a> · <a href="#status">Status</a> · <a href="#safety-boundary">Safety boundary</a> · <a href="#documentation">Documentation</a> · <a href="#license">License</a></p>
+</div>
+
+## Quick start
+
+Explore the data flow with the supplied synthetic examples. You can follow one post from capture to analysis without connecting an account, installing an extension or recording a real feed.
+
+1. Compare the [recording session](fixtures/synthetic/v1/recording-session.json) and [browser session](fixtures/synthetic/v1/dom-session.json). Look for which observations each input can supply.
+2. Review the [normalized posts](fixtures/synthetic/v1/canonical-posts.json) alongside the [deduplication cases](fixtures/synthetic/v1/dedup-role-collisions.json). Check how repeated text with a different role is represented.
+3. Compare the [analysis records](fixtures/synthetic/v1/analysis-records.json) with the [report methodology](docs/research/report-methodology.md). Distinguish an interesting claim from a claim supported by a primary source.
+4. Check the [privacy rejection fixture](fixtures/synthetic/v1/privacy-rejection.json) before adding a new example. Keep real accounts and private content out of fixtures.
+
+### Developer checks
+
+Start with the [Gate 2 implementation guide](docs/gate2/README.md) for the recording and local storage path. Review the [Gate 3 extension guide](docs/gate3/README.md) separately for browser permissions and lifecycle. The portable CI job uses `bash tests/check_repo.sh`. Inspect [the check script](tests/check_repo.sh) and [CI configuration](.github/workflows/ci.yml) for platform-specific steps. A synthetic check cannot establish live account safety.
+
+## Project overview
 
 X Feed Intelligence is a local-first project for turning user-supplied X/Twitter feed recordings or explicitly captured visible posts into a deduplicated, source-verified signal report.
 
